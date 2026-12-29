@@ -36,7 +36,7 @@ mcp = MCPServer(name="nikcontrol", title="Nikon Z5 II", instructions=(
     "get_live_view_image and give x and y as pixels in that picture. For a focus stack: find_focus on the nearest and the "
     "farthest part of the subject, then run_focus_stack with those two positions and a step size, then check_stack. Focus "
     "positions count drive steps from the lens's near end stop, larger is further away. If a tool says the camera was "
-    "restarted, the Nikon SDK failed and the camera has already been brought back: try again. Focus moves wear the lens: "
+    "restarted, the camera program failed and the camera has already been brought back: try again. Focus moves wear the lens: "
     "don't measure or stack more often than the job needs."))
 
 
@@ -189,11 +189,11 @@ def apply_profile(name: Annotated[str | None, Field(description="leave out to li
 
 @tool()
 def camera_setting(
-    name: Annotated[str | None, Field(description="the SDK's name for the setting; leave out to list them")] = None,
+    name: Annotated[str | None, Field(description="the setting's name, or its number such as 0xD1A4; leave out to list the named ones")] = None,
     value: Annotated[str | int | float | None, Field(description="leave out to only read it")] = None,
     search: Annotated[str, Field(description="when listing: only names containing this")] = "",
 ) -> dict[str, Any]:
-    """Read or change any other setting the camera has. Values are the SDK's own, and often numbers."""
+    """Read or change any other setting the camera has. Values are the camera's own, and often numbers."""
     return {"settings": svc.all_settings(search)} if name is None else svc.sdk_setting(name, value)
 
 
@@ -272,7 +272,7 @@ def check_stack(
 
 @tool()
 def get_diagnostics() -> dict[str, Any]:
-    """Recent Nikon SDK failures, the folders with their logs and memory dumps, and recent messages."""
+    """Recent failures of the camera program, the folders with their logs and memory dumps, and recent messages."""
     return svc.diagnostics()
 
 

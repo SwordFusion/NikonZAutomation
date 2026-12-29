@@ -27,7 +27,7 @@ RAW_KINDS = {0: "uncompressed", 1: "compressed", 2: "lossless", 3: "high efficie
 AREAS = {0: "full", 3: "FX", 4: "DX", 8: "1:1", 9: "16:9"}
 OFF_ON = {0: "off", 1: "on"}
 
-# name here -> (the SDK's name, labels for its numbers, what it is)
+# name here -> (the name nikcam knows it by, labels for its numbers, what it is)
 SETTINGS = {
     "shutter": ("ShutterSpeed", None, "shutter speed, such as 1/100"),
     "aperture": ("Aperture", None, "f-number, such as 5.6. With a macro lens the available numbers shift with focus"),
@@ -109,7 +109,7 @@ class Service:
 
     @staticmethod
     def _again(job):
-        """For things that are safe to repeat: if the SDK fails, the camera is brought back and it's tried again."""
+        """For things that are safe to repeat: if the camera process fails, the camera is brought back and it's tried again."""
         for _ in range(2):
             try:
                 return job()
@@ -232,7 +232,7 @@ class Service:
             return {n: self._read(n) for n in values}
 
     def all_settings(self, search=""):
-        """Every setting the camera has, by the SDK's own names."""
+        """The settings nikcam knows by name. Any other can be reached by its number."""
         self._need()
 
         def plain(s):
@@ -241,7 +241,7 @@ class Service:
                 for c in self._again(self.cam.settings) if plain(search) in plain(c["name"])]
 
     def sdk_setting(self, name, value=None):
-        """Reads or sets any setting by the SDK's name."""
+        """Reads or sets any setting by its name or number."""
         self._need()
         if value is not None:
             with self._operation(f"setting {name}"):
@@ -470,7 +470,7 @@ class Service:
                 r["files"] = [f["file"] for f in r["files"]]
                 job.result, job.state, job.text = r, "done", f"{r['slices']} slices in {r['seconds']:.0f} s, in {folder}"
                 if r["failures"]:
-                    job.text += f" (taken again after {len(r['failures'])} SDK failure)"
+                    job.text += f" (taken again after {len(r['failures'])} failure of the camera program)"
             except Cancelled as e:
                 job.state, job.error = "cancelled", f"{e}; what was taken is in the 'incomplete' folder"
             except Busy as e:
@@ -556,7 +556,7 @@ class Service:
 
 
 def _tidy(name, value):
-    # The SDK describes JPEG sizes with another camera's resolution, "L(8256x5504)": keep only the letter.
+    # JPEG sizes come as "L(6048x4032)": keep only the letter.
     return value.split("(")[0] if name == "jpeg_size" and isinstance(value, str) else value
 
 

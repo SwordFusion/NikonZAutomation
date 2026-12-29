@@ -15,7 +15,7 @@ class ClearMemory(unittest.TestCase):
         with mock.patch.object(camera.subprocess, "run", **result) as run:
             return camera.clear_memory(), run
 
-    def test_sends_delete_all_without_the_sdk(self):
+    def test_sends_delete_all(self):
         answer = types.SimpleNamespace(stdout='{"ok":true,"operation":"0x90c3","response":"0x2001","values":[]}\n')
         got, run = self.run_with(return_value=answer)
         self.assertEqual((got["ok"], got["response"]), (True, "0x2001"))

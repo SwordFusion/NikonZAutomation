@@ -31,12 +31,12 @@ It needs Windows and Python 3.12 or later; everything else is included. If it pr
 - Points are pixels in the last picture you got.
 - For a focus stack: `find_focus` on the nearest and farthest part, `run_focus_stack`, then `check_stack`.
 - Focus moves wear the lens. Don't repeat them without a reason.
-- If an error says the camera process was restarted, the Nikon SDK crashed and has recovered. Try again.
+- If an error says the camera process was restarted, the camera program failed and has recovered. Try again.
 
 ## If you're changing the code
-- [README.md](README.md#how-its-built) explains the structure, how focus stacking works, and the SDK's problems with their workarounds. **Read the workarounds before changing anything in `camera/`, `camera.py` or `stack.py`:** most of the odd-looking code is one of them.
+- [README.md](README.md#how-its-built) explains the structure, how focus stacking works, and how the camera behaves with what the app does about it. **Read those tables before changing anything in `camera/`, `camera.py` or `stack.py`:** most of the odd-looking code is one of them.
 - Run `python -m unittest discover tests`. It needs no camera.
-- After changing `camera/nikcam.cpp`, run `build.ps1 -Package` and commit `bin/nikcam.zip` with it. That needs Visual Studio with C++, and the SDK. A test fails if the two don't match.
-- **Never commit** the SDK's documents, headers or sample code (`NikonSDKv2`), or text from them. Only the runtime files listed in [NOTICE.md](NOTICE.md) belong here, inside `bin/nikcam.zip`. Also never commit `.local`, which holds logs and memory dumps.
+- After changing `camera/nikcam.cpp`, run `build.ps1 -Package` and commit `bin/nikcam.zip` with it. That needs Visual Studio with C++, and nothing from Nikon. A test fails if the two don't match.
+- **Never commit** anything of Nikon's: its SDK, or the SDK's documents, headers or sample code (`NikonSDKv2`), or text from them. The app doesn't use the SDK ([NOTICE.md](NOTICE.md)). Also never commit `.local`, which holds logs and memory dumps.
 - Test on the real camera sparingly, because of the lens. `tests/test_stack.py` has a simulated lens for focus logic.
-- Add real SDK crashes to [Nikon SDK Crashes.md](Nikon%20SDK%20Crashes.md). The steps are at its end.
+- [Nikon SDK Crashes.md](Nikon%20SDK%20Crashes.md) records the failures of Nikon's SDK that led to dropping it. A failure of the camera program now is our own bug, or the camera's or Windows': look at its folder in `.local\failures` and fix it.

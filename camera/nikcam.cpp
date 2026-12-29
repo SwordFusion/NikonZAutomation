@@ -1,6 +1,6 @@
-// nikcam: the only program that loads the Nikon SDK. One camera, one command at a time.
+// nikcam: the only program that talks to the camera. One camera, one command at a time.
 //
-//   nikcam.exe SDK_BINARY_FOLDER LOG_FILE
+//   nikcam.exe LOG_FILE
 //
 // stdin   one command per line, tab separated:   ID <tab> COMMAND <tab> ARG ...      (UTF-8)
 // stdout  packets: 'N' 'K' type 0, u32 length, payload
@@ -10,12 +10,15 @@
 //
 //   nikcam.exe mtp OPERATION [PARAMETER ...]        numbers, e.g.  nikcam.exe mtp 0x90C3 0
 //
-// Sends one command without data straight to the camera through Windows, WITHOUT loading the Nikon SDK, and prints
-// the answer as one line of JSON. For what the SDK doesn't offer on this camera, such as deleting the pictures the
-// camera still holds in its memory (0x90C3, parameter 0) after a transfer that never finished.
+// Sends one command without data to the camera and prints the answer as one line of JSON.
 //
-// Every SDK call is logged before it starts and after it returns, and each line goes straight to
-// Windows, so the log shows what was in progress if the SDK takes this process down.
+// It does NOT use Nikon's SDK. It sends the camera's own commands (MTP, the protocol cameras speak over USB) through
+// Windows Portable Devices, which is part of Windows and uses the driver Windows installs for every camera. Nikon's
+// SDK crashed and hung at random in its own USB code ("Nikon SDK Crashes.md"); none of that code is loaded here.
+// The commands and their numbers are Nikon's, from the Z5 II's command document that comes with the SDK.
+//
+// Every command to the camera is logged before it starts and after it returns, and each line goes straight to
+// Windows, so the log shows what was in progress if this process is ever taken down.
 #include <windows.h>
 #include <werapi.h>
 #include <PortableDeviceApi.h>
@@ -34,8 +37,6 @@
 #include <string>
 #include <thread>
 #include <vector>
-#include "Maid3d1.h"
-#include "Maid3.h"
 
 #pragma comment(lib, "PortableDeviceGUIDs.lib")
 #pragma comment(lib, "ole32.lib")
@@ -67,7 +68,6 @@ static void logf(const char* fmt, ...) {
 static HANDLE g_out;
 static std::mutex g_outLock;
 
-// Ends the process at once. A normal exit runs the SDK's cleanup, which can wait forever for its own threads.
 static void quitNow(UINT code) {
     logf("QUIT  %u", code);
     TerminateProcess(GetCurrentProcess(), code);
@@ -120,520 +120,833 @@ static std::wstring wide(const string& s) {
 }
 
 static string num(double v) { char b[40]; sprintf_s(b, "%.10g", v); return b; }
+static string hex(unsigned long v) { char b[20]; sprintf_s(b, "0x%04lx", v); return b; }
 
-// ---------------------------------------------------------------- SDK
-static LPMAIDInitializeSDKProc pInit;
-static LPMAIDFreeSDKProc pFree;
-static LPMAIDConnectDeviceProc pConnect;
-static LPMAIDDisconnectDeviceProc pDisconnect;
-static LPMAIDStartLiveView pStartLV;
-static LPMAIDStopLiveView pStopLV;
-static LPMAIDGetLiveViewStatus pLVStatus;
-static LPMAIDSetLoggingLevel pSetLog;
-static LPMAIDStartShooting pShoot;
-static LPMAIDGetCapability pGet;
-static LPMAIDSetCapability pSet;
-static LPMAIDEnumDevices pDevices;
-static LPMAIDStartOperation pStart;
-static LPMAIDSetImageVideoSavePath pSavePath;
+struct Fail { int code; string text; };
 
+// ---------------------------------------------------------------- the camera's commands and answers
+enum : ULONG {
+    OP_GetObjectInfo = 0x1008, OP_GetObject = 0x1009, OP_GetDevicePropDesc = 0x1014, OP_SetDevicePropValue = 0x1016,
+    OP_InitiateCaptureRecInSdram = 0x90C0, OP_AfDrive = 0x90C1, OP_DeleteImagesInSdram = 0x90C3, OP_DeviceReady = 0x90C8,
+    OP_AfAndCaptureRecInSdram = 0x90CB, OP_StartLiveView = 0x9201, OP_EndLiveView = 0x9202, OP_MfDrive = 0x9204,
+    OP_ChangeAfArea = 0x9205, OP_AfDriveCancel = 0x9206, OP_GetEventEx = 0x941C, OP_GetLiveViewImageEx = 0x9428,
+    OP_GetDevicePropDescEx = 0x943A, OP_SetDevicePropValueEx = 0x943C,
+};
+enum : ULONG {
+    RC_OK = 0x2001, RC_Busy = 0x2019, RC_OutOfFocus = 0xA002, RC_NotLiveView = 0xA00B, RC_MfDriveEnd = 0xA00C, RC_MfDriveShort = 0xA00E,
+    RC_BulbBusy = 0xA200, RC_SilentBusy = 0xA201,
+};
+enum : ULONG { EV_DevicePropChanged = 0x4006, EV_ObjectAddedInSdram = 0xC101, EV_CaptureCompleteRecInSdram = 0xC102 };
+
+static const char* answerName(ULONG c) {
+    switch (c) {
+    case 0x2001: return "OK";
+    case 0x2002: return "general error";
+    case 0x2003: return "the session is not open";
+    case 0x2005: return "the camera doesn't support this command";
+    case 0x2006: return "the camera doesn't support this parameter";
+    case 0x2007: return "the transfer was not completed";
+    case 0x2009: return "there is no such picture in the camera";
+    case 0x200A: return "the camera doesn't have this setting";
+    case 0x200C: return "the memory card is full";
+    case 0x200F: return "the camera does not allow this now";
+    case 0x2019: return "the camera is busy";
+    case 0x201B: return "the value has the wrong format";
+    case 0x201C: return "the camera does not accept this value now";
+    case 0x201D: return "the parameter is out of range";
+    case 0xA001: return "the camera reports a hardware error";
+    case 0xA002: return "out of focus";
+    case 0xA003: return "the camera could not change its mode";
+    case 0xA004: return "the camera is not in a state for this (lens, focus mode, battery or a warning on the camera)";
+    case 0xA008: return "the shutter speed is Bulb";
+    case 0xA00B: return "live view is not on";
+    case 0xA00C: return "the focus reached the end of its travel";
+    case 0xA00E: return "the focus could not move that far";
+    case 0xA021: return "memory card error";
+    case 0xA022: return "the memory card is not formatted";
+    case 0xA200: return "a bulb exposure is running";
+    case 0xA201: return "a silent exposure is running";
+    case 0xA204: return "the shutter speed is Time";
+    }
+    return "the camera refused";
+}
+
+struct Reply { HRESULT hr = S_OK; ULONG code = 0; vector<ULONG> params; vector<BYTE> data; const char* where = ""; };
+
+// ---------------------------------------------------------------- Windows Portable Devices
+static IPortableDevice* g_dev = NULL;
+static std::recursive_mutex g_mtp;                      // one command to the camera at a time
 static std::atomic<unsigned> g_seq{0};
+static bool g_connected = false;
 
-template <class F> static int sdk(const string& what, F f) {
-    unsigned n = ++g_seq;
-    logf("CALL  #%u %s", n, what.c_str());
-    ULONGLONG t = GetTickCount64();
-    int r = (int)f();
-    logf("DONE  #%u result %d, %llu ms", n, r, GetTickCount64() - t);
+static IPortableDeviceValues* wpdCommand(const PROPERTYKEY& k) {
+    IPortableDeviceValues* c = NULL;
+    if (FAILED(CoCreateInstance(CLSID_PortableDeviceValues, NULL, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&c)))) throw Fail{-2, "Windows could not prepare a command"};
+    c->SetGuidValue(WPD_PROPERTY_COMMON_COMMAND_CATEGORY, k.fmtid);
+    c->SetUnsignedIntegerValue(WPD_PROPERTY_COMMON_COMMAND_ID, k.pid);
+    return c;
+}
+
+static void wpdParams(IPortableDeviceValues* c, ULONG op, const vector<ULONG>& p) {
+    IPortableDevicePropVariantCollection* params = NULL;
+    CoCreateInstance(CLSID_PortableDevicePropVariantCollection, NULL, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&params));
+    c->SetUnsignedIntegerValue(WPD_PROPERTY_MTP_EXT_OPERATION_CODE, op);
+    for (ULONG x : p) {
+        PROPVARIANT v;
+        PropVariantInit(&v);
+        v.vt = VT_UI4;
+        v.ulVal = x;
+        params->Add(&v);
+    }
+    c->SetIPortableDevicePropVariantCollectionValue(WPD_PROPERTY_MTP_EXT_OPERATION_PARAMS, params);
+    params->Release();
+}
+
+// Sends c and releases it. False (with r.hr and r.where) when Windows or the driver refused.
+static bool wpdSend(IPortableDeviceValues* c, IPortableDeviceValues** res, Reply& r, const char* where) {
+    *res = NULL;
+    r.where = where;
+    r.hr = g_dev ? g_dev->SendCommand(0, c, res) : E_HANDLE;
+    c->Release();
+    if (FAILED(r.hr)) return false;
+    HRESULT done = E_FAIL;
+    (*res)->GetErrorValue(WPD_PROPERTY_COMMON_HRESULT, &done);
+    if (FAILED(done)) { r.hr = done; (*res)->Release(); *res = NULL; return false; }
+    return true;
+}
+
+static void wpdAnswer(IPortableDeviceValues* res, Reply& r) {
+    res->GetUnsignedIntegerValue(WPD_PROPERTY_MTP_EXT_RESPONSE_CODE, &r.code);
+    IPortableDevicePropVariantCollection* back = NULL;
+    if (SUCCEEDED(res->GetIPortableDevicePropVariantCollectionValue(WPD_PROPERTY_MTP_EXT_RESPONSE_PARAMS, &back)) && back) {
+        DWORD k = 0;
+        back->GetCount(&k);
+        for (DWORD i = 0; i < k; i++) {
+            PROPVARIANT v;
+            PropVariantInit(&v);
+            if (SUCCEEDED(back->GetAt(i, &v))) r.params.push_back(v.ulVal);
+        }
+        back->Release();
+    }
+}
+
+static void wpdFinish(Reply& r, LPWSTR ctx) {
+    IPortableDeviceValues* c = wpdCommand(WPD_COMMAND_MTP_EXT_END_DATA_TRANSFER), *res;
+    c->SetStringValue(WPD_PROPERTY_MTP_EXT_TRANSFER_CONTEXT, ctx);
+    CoTaskMemFree(ctx);
+    if (!wpdSend(c, &res, r, "ending the transfer")) return;
+    wpdAnswer(res, r);
+    res->Release();
+}
+
+enum Phase { NoData, ReadData, WriteData };
+
+// One command to the camera. Never throws: the caller looks at hr and code.
+static Reply mtpRaw(Phase phase, ULONG op, const vector<ULONG>& p, const vector<BYTE>* out = NULL) {
+    Reply r;
+    std::lock_guard<std::recursive_mutex> l(g_mtp);
+    IPortableDeviceValues* res;
+    if (phase == NoData) {
+        IPortableDeviceValues* c = wpdCommand(WPD_COMMAND_MTP_EXT_EXECUTE_COMMAND_WITHOUT_DATA_PHASE);
+        wpdParams(c, op, p);
+        if (!wpdSend(c, &res, r, "sending the command")) return r;
+        wpdAnswer(res, r);
+        res->Release();
+        return r;
+    }
+    LPWSTR ctx = NULL;
+    if (phase == ReadData) {
+        IPortableDeviceValues* c = wpdCommand(WPD_COMMAND_MTP_EXT_EXECUTE_COMMAND_WITH_DATA_TO_READ);
+        wpdParams(c, op, p);
+        if (!wpdSend(c, &res, r, "sending the command")) return r;
+        ULONG total = 0;
+        res->GetStringValue(WPD_PROPERTY_MTP_EXT_TRANSFER_CONTEXT, &ctx);
+        res->GetUnsignedIntegerValue(WPD_PROPERTY_MTP_EXT_TRANSFER_TOTAL_DATA_SIZE, &total);
+        res->Release();
+        r.data.reserve(total);
+        while (r.data.size() < total) {
+            ULONG want = total - (ULONG)r.data.size();
+            vector<BYTE> buf(want);
+            c = wpdCommand(WPD_COMMAND_MTP_EXT_READ_DATA);
+            c->SetStringValue(WPD_PROPERTY_MTP_EXT_TRANSFER_CONTEXT, ctx);
+            c->SetUnsignedIntegerValue(WPD_PROPERTY_MTP_EXT_TRANSFER_NUM_BYTES_TO_READ, want);
+            c->SetBufferValue(WPD_PROPERTY_MTP_EXT_TRANSFER_DATA, buf.data(), want);
+            if (!wpdSend(c, &res, r, "reading the data")) { CoTaskMemFree(ctx); return r; }
+            BYTE* got = NULL;
+            DWORD n = 0;
+            res->GetBufferValue(WPD_PROPERTY_MTP_EXT_TRANSFER_DATA, &got, &n);
+            ULONG said = n;
+            res->GetUnsignedIntegerValue(WPD_PROPERTY_MTP_EXT_TRANSFER_NUM_BYTES_READ, &said);
+            if (said < n) n = said;
+            if (got) { r.data.insert(r.data.end(), got, got + n); CoTaskMemFree(got); }
+            res->Release();
+            if (!n) break;
+        }
+        ULONG had = total;
+        wpdFinish(r, ctx);
+        if (SUCCEEDED(r.hr) && r.code == RC_OK && r.data.size() != had) { r.hr = E_FAIL; r.where = "reading the data (it came short)"; }
+        return r;
+    }
+    IPortableDeviceValues* c = wpdCommand(WPD_COMMAND_MTP_EXT_EXECUTE_COMMAND_WITH_DATA_TO_WRITE);
+    wpdParams(c, op, p);
+    c->SetUnsignedLargeIntegerValue(WPD_PROPERTY_MTP_EXT_TRANSFER_TOTAL_DATA_SIZE, out->size());
+    if (!wpdSend(c, &res, r, "sending the command")) return r;
+    res->GetStringValue(WPD_PROPERTY_MTP_EXT_TRANSFER_CONTEXT, &ctx);
+    res->Release();
+    c = wpdCommand(WPD_COMMAND_MTP_EXT_WRITE_DATA);
+    c->SetStringValue(WPD_PROPERTY_MTP_EXT_TRANSFER_CONTEXT, ctx);
+    c->SetUnsignedIntegerValue(WPD_PROPERTY_MTP_EXT_TRANSFER_NUM_BYTES_TO_WRITE, (ULONG)out->size());
+    c->SetBufferValue(WPD_PROPERTY_MTP_EXT_TRANSFER_DATA, (BYTE*)out->data(), (DWORD)out->size());
+    if (!wpdSend(c, &res, r, "writing the data")) { CoTaskMemFree(ctx); return r; }
+    res->Release();
+    wpdFinish(r, ctx);
     return r;
 }
 
-struct Cap { ULONG id, type, ops; string name; };
-static std::mutex g_capLock;
-static std::map<ULONG, Cap> g_caps;
-static bool g_connected = false;
-
-// Signals from the SDK's threads to the command thread.
-static std::mutex g_sigLock;
-static std::condition_variable g_sig;
-static vector<string> g_saved;
-static int g_captureComplete = 0, g_captureFailed = 0;
-
-static void storeCap(const NkMAIDCapInfo* c, bool opsOnly) {
-    std::lock_guard<std::mutex> l(g_capLock);
-    Cap& k = g_caps[c->ulID];
-    k.id = c->ulID;
-    k.ops = c->ulOperations;
-    if (!opsOnly || k.name.empty()) {
-        k.type = c->ulType;
-        k.name = string((const char*)c->szDescription, strnlen((const char*)c->szDescription, 256));
-        if (k.name.rfind("kNkMAIDCapability_", 0) == 0) k.name = k.name.substr(18);
-    }
+// The same, logged. quiet: for what repeats many times a second (live view pictures, asking for events).
+static Reply mtp(const string& what, Phase phase, ULONG op, const vector<ULONG>& p = {}, const vector<BYTE>* out = NULL, bool quiet = false) {
+    unsigned n = ++g_seq;
+    if (!quiet) logf("CALL  #%u %s", n, what.c_str());
+    ULONGLONG t = GetTickCount64();
+    Reply r = mtpRaw(phase, op, p, out);
+    if (FAILED(r.hr)) logf("DONE  #%u %s: Windows error 0x%08lx while %s, %llu ms", n, what.c_str(), (unsigned long)r.hr, r.where, GetTickCount64() - t);
+    else if (!quiet || (r.code != RC_OK && r.code != RC_Busy && r.code != RC_NotLiveView))
+        logf("DONE  #%u %s: answer 0x%04lx, %zu bytes, %llu ms", n, what.c_str(), r.code, r.data.size(), GetTickCount64() - t);
+    return r;
 }
 
-static string capName(ULONG id) {
-    std::lock_guard<std::mutex> l(g_capLock);
-    auto i = g_caps.find(id);
-    return i == g_caps.end() ? std::to_string(id) : i->second.name;
+static void mustBeOk(const Reply& r, const string& what) {
+    if (FAILED(r.hr)) { char b[80]; sprintf_s(b, " (Windows error 0x%08lx while %s)", (unsigned long)r.hr, r.where); throw Fail{-2, what + " failed" + b}; }
+    if (r.code != RC_OK) throw Fail{(int)r.code, what + " failed: " + answerName(r.code) + " (" + hex(r.code) + ")"};
 }
 
-static void* CALLBACK onAlloc(size_t n) { return malloc(n); }
-static void CALLBACK onFree(void* p) { free(p); }
-
-static void CALLBACK onEvent(NKREF, ULONG ev, NKPARAM data) {
-    string extra;
-    switch (ev) {
-    case kNkMAIDEvent_CapChange:
-    case kNkMAIDEvent_CapChangeOperationOnly:
-        if (!data) return;
-        storeCap((NkMAIDCapInfo*)data, ev == kNkMAIDEvent_CapChangeOperationOnly);
-        logf("EVENT %lu capability changed: %s", ev, capName(((NkMAIDCapInfo*)data)->ulID).c_str());
-        free((void*)data);
-        return;
-    case kNkMAIDEvent_CapChangeValueOnly: {
-        string n = capName((ULONG)data);
-        logf("EVENT %lu value changed: %s", ev, n.c_str());
-        packet('J', "{\"event\":\"value\",\"name\":" + q(n) + "}");
-        return;
-    }
-    case kNkMAIDEvent_ImageSaved: {
-        string p = utf8((const wchar_t*)data);
-        logf("EVENT %lu image saved: %s", ev, p.c_str());
-        free((void*)data);
-        { std::lock_guard<std::mutex> l(g_sigLock); g_saved.push_back(p); }
-        g_sig.notify_all();
-        packet('J', "{\"event\":\"saved\",\"path\":" + q(p) + "}");
-        return;
-    }
-    case kNkMAIDEvent_CaptureComplete: {
-        { std::lock_guard<std::mutex> l(g_sigLock); g_captureComplete++; }
-        g_sig.notify_all();
-        break;
-    }
-    case kNkMAIDEvent_StorageFull_ImageNotSaved:
-    case kNkMAIDEvent_AcquireFailed_ImageNotSaved: {
-        { std::lock_guard<std::mutex> l(g_sigLock); g_captureFailed = (int)ev; }
-        g_sig.notify_all();
-        break;
-    }
-    }
-    logf("EVENT %lu data %llu", ev, (unsigned long long)data);
-    packet('J', "{\"event\":\"sdk\",\"code\":" + std::to_string(ev) + ",\"data\":" + std::to_string((unsigned long long)data) + "}");
-}
-
-static ULONG CALLBACK onUIRequest(NKREF, LPNkMAIDUIRequestInfo r) {
-    logf("SDK ASKS type %lu: %s / %s", r->ulType, r->lpPrompt ? (const char*)r->lpPrompt : "", r->lpDetail ? (const char*)r->lpDetail : "");
-    return r->ulDefault;
-}
-static void CALLBACK onProgress(ULONG, ULONG, NKREF, ULONG, ULONG) {}
-static NKERROR CALLBACK onData(NKREF, LPVOID, LPVOID) { return kNkMAIDResult_NoError; }
-
-// ---------------------------------------------------------------- live view: only the newest frame is kept
-static std::mutex g_lvLock;
-static std::condition_variable g_lvSig;
-static NkMAIDLiveViewData* g_frame = NULL;
-static ULONGLONG g_frameTick = 0;
-static unsigned g_frameNo = 0, g_frameSent = 0;
-static bool g_quit = false;
-
-struct FrameNote { ULONGLONG tick; ULONG bytes; };      // stays in the memory dump if the process crashes
-static FrameNote g_recent[256];
-
-static void freeFrame(NkMAIDLiveViewData* f) {
-    if (!f) return;
-    free(f->pImageData);
-    free(f);
-}
-
-static NKERROR CALLBACK onFrame(NKREF, LPNkMAIDLiveViewData f) {
-    static ULONGLONG t0 = 0, last = 0, gap = 0;
-    static unsigned n = 0;
-    if (!f) return kNkMAIDResult_NoError;
-    if (!f->ulLvImageSize || !f->pImageData) { freeFrame(f); return kNkMAIDResult_NoError; }
-    ULONGLONG now = GetTickCount64();
-    if (last && now - last > gap) gap = now - last;
-    if (!last || now - last > 500) logf("LIVE  frame after %llu ms", last ? now - last : 0);
-    last = now;
-    n++;
-    if (!t0) t0 = now;
-    if (now - t0 >= 10000) {
-        logf("LIVE  %u frames in %.1f s (%.1f fps), longest gap %llu ms", n, (now - t0) / 1000.0, n * 1000.0 / (now - t0), gap);
-        t0 = now; n = 0; gap = 0;
-    }
-    NkMAIDLiveViewData* old;
-    {
-        std::lock_guard<std::mutex> l(g_lvLock);
-        g_recent[g_frameNo % 256] = {now, f->ulLvImageSize};
-        g_frameNo++;
-        g_frameTick = now;
-        old = g_frame;
-        g_frame = f;
-    }
-    freeFrame(old);
-    g_lvSig.notify_one();
-    return kNkMAIDResult_NoError;
-}
-
-static void frameSender() {
+// A command that the camera may refuse for a moment while it is busy with the one before.
+static Reply mtpPatient(const string& what, Phase phase, ULONG op, const vector<ULONG>& p = {}, const vector<BYTE>* out = NULL, int patienceMs = 3000) {
+    ULONGLONG t0 = GetTickCount64();
     for (;;) {
-        NkMAIDLiveViewData* f;
-        unsigned no;
-        {
-            std::unique_lock<std::mutex> l(g_lvLock);
-            g_lvSig.wait(l, [] { return g_frame || g_quit; });
-            if (g_quit) return;
-            f = g_frame;
-            g_frame = NULL;
-            no = g_frameNo;
+        Reply r = mtp(what, phase, op, p, out);
+        if (FAILED(r.hr) || r.code != RC_Busy || GetTickCount64() - t0 > (ULONGLONG)patienceMs) return r;
+        Sleep(40);
+    }
+}
+
+// ---------------------------------------------------------------- finding and opening the camera
+struct Found { std::wstring id; string name; };
+
+static vector<Found> findCameras() {
+    vector<Found> out;
+    IPortableDeviceManager* mgr = NULL;
+    if (FAILED(CoCreateInstance(CLSID_PortableDeviceManager, NULL, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&mgr)))) throw Fail{-2, "Windows could not list the connected devices"};
+    mgr->RefreshDeviceList();
+    DWORD n = 0;
+    mgr->GetDevices(NULL, &n);
+    vector<PWSTR> ids(n ? n : 1, NULL);
+    if (n) mgr->GetDevices(ids.data(), &n);
+    for (DWORD i = 0; i < n; i++) {
+        std::wstring low = ids[i];
+        for (auto& ch : low) ch = towlower(ch);
+        if (low.find(L"vid_04b0") != std::wstring::npos) {                      // Nikon's USB vendor number
+            wchar_t name[256] = L"";
+            DWORD len = 256;
+            if (FAILED(mgr->GetDeviceFriendlyName(ids[i], name, &len)) || !name[0]) { len = 256; mgr->GetDeviceDescription(ids[i], name, &len); }
+            out.push_back({ids[i], utf8(name)});
         }
-        const NKMAIDLiveViewHeader& h = f->stLiveViewHeader;
-        char j[700];
-        sprintf_s(j, "{\"n\":%u,\"total\":[%u,%u],\"area\":[%u,%u],\"centre\":[%u,%u],\"jpeg\":[%u,%u],"
-                  "\"af_size\":[%u,%u],\"af_centre\":[%u,%u],\"focused\":%d,\"af_drive\":%d,\"af_enable\":%d,"
-                  "\"rotation\":%d,\"temperature\":%d,\"time_left\":%u}", no,
-                  h.m_TotalW.uiSize, h.m_TotalH.uiSize, h.m_DispAreaW.uiSize, h.m_DispAreaH.uiSize,
-                  h.m_DispCenterW.uiSize, h.m_DispCenterH.uiSize, h.m_JpegW.uiSize, h.m_JpegH.uiSize,
-                  h.m_AFFrameSizeW.uiSize, h.m_AFFrameSizeH.uiSize, h.m_AFCenterW.uiSize, h.m_AFCenterH.uiSize,
-                  h.m_cFocused, h.m_cAFDriveStatus, h.m_cAFEnable, h.m_cRotation, h.m_cPictureTakingTemperatureStatus,
-                  h.m_TimeRemain.uiSize);
-        uint32_t jl = (uint32_t)strlen(j);
-        // The SDK hands over its whole buffer (about 700 KB): send only up to the JPEG's end marker.
-        const unsigned char* d = (const unsigned char*)f->pImageData;
-        size_t n = f->ulLvImageSize;
-        while (n > 2 && !(d[n - 2] == 0xFF && d[n - 1] == 0xD9)) n--;
-        packet('F', string((char*)&jl, 4) + j, d, n > 2 ? n : f->ulLvImageSize);
-        g_frameSent++;
-        freeFrame(f);
+        CoTaskMemFree(ids[i]);
     }
+    mgr->Release();
+    return out;
 }
 
-// ---------------------------------------------------------------- capability values
-static void freeValue(void* p, eNkMAIDDataType t) {
-    if (!p) return;
-    if (t == kNkMAIDDataType_EnumPtr) free(((NkMAIDEnum*)p)->pData);
-    if (t == kNkMAIDDataType_ArrayPtr) free(((NkMAIDArray*)p)->pData);
-    free(p);
+static void openCamera(const std::wstring& id) {
+    IPortableDeviceValues* client = NULL;
+    IPortableDevice* dev = NULL;
+    HRESULT hr;
+    if (FAILED(hr = CoCreateInstance(CLSID_PortableDeviceValues, NULL, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&client))) ||
+        FAILED(hr = CoCreateInstance(CLSID_PortableDeviceFTM, NULL, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dev))))
+        throw Fail{-2, "Windows could not prepare the connection"};
+    client->SetStringValue(WPD_CLIENT_NAME, L"nikcam");
+    client->SetUnsignedIntegerValue(WPD_CLIENT_MAJOR_VERSION, 2);
+    client->SetUnsignedIntegerValue(WPD_CLIENT_MINOR_VERSION, 0);
+    client->SetUnsignedIntegerValue(WPD_CLIENT_REVISION, 0);
+    hr = dev->Open(id.c_str(), client);
+    client->Release();
+    if (FAILED(hr)) { dev->Release(); char b[60]; sprintf_s(b, " (Windows error 0x%08lx)", (unsigned long)hr); throw Fail{-2, string("could not open the camera") + b}; }
+    std::lock_guard<std::recursive_mutex> l(g_mtp);
+    g_dev = dev;
 }
 
-static string elements(ULONG type, ULONG count, int bytes, const void* data) {
-    string o = "[";
-    const char* c = (const char*)data;
-    if (!data) return "null";
-    if (type == kNkMAIDArrayType_PackedString) {
-        for (ULONG i = 0; i < count;) {
-            string s(c + i, strnlen(c + i, count - i));
-            if (i) o += ",";
-            o += q(s);
-            i += (ULONG)s.size() + 1;
-        }
-        return o + "]";
-    }
-    for (ULONG i = 0; i < count; i++) {
-        if (i) o += ",";
-        const char* e = c + (size_t)i * bytes;
-        if (type == kNkMAIDArrayType_String) o += q(string(e, strnlen(e, bytes)));
-        else if (type == kNkMAIDArrayType_Float) o += num(*(double*)e);
-        else if (type == kNkMAIDArrayType_Integer) o += std::to_string(bytes == 1 ? *(int8_t*)e : bytes == 2 ? *(int16_t*)e : *(int32_t*)e);
-        else if (bytes == 1 || bytes == 2 || bytes == 4) o += std::to_string(bytes == 1 ? *(uint8_t*)e : bytes == 2 ? *(uint16_t*)e : *(uint32_t*)e);
-        else return "null";
-    }
-    return o + "]";
+static void closeCamera() {
+    std::lock_guard<std::recursive_mutex> l(g_mtp);
+    if (g_dev) { g_dev->Close(); g_dev->Release(); g_dev = NULL; }
 }
 
-static string describe(const void* p, eNkMAIDDataType t, bool withChoices) {
-    switch (t) {
-    case kNkMAIDDataType_BooleanPtr: return string("\"type\":\"bool\",\"value\":") + (*(uint8_t*)p ? "true" : "false");
-    case kNkMAIDDataType_IntegerPtr: return "\"type\":\"int\",\"value\":" + std::to_string(*(SLONG*)p);
-    case kNkMAIDDataType_UnsignedPtr: return "\"type\":\"unsigned\",\"value\":" + std::to_string(*(ULONG*)p);
-    case kNkMAIDDataType_FloatPtr: return "\"type\":\"float\",\"value\":" + num(*(double*)p);
-    case kNkMAIDDataType_PointPtr: return "\"type\":\"point\",\"value\":[" + std::to_string(((NkMAIDPoint*)p)->x) + "," + std::to_string(((NkMAIDPoint*)p)->y) + "]";
-    case kNkMAIDDataType_SizePtr: return "\"type\":\"size\",\"value\":[" + std::to_string(((NkMAIDSize*)p)->w) + "," + std::to_string(((NkMAIDSize*)p)->h) + "]";
-    case kNkMAIDDataType_StringPtr: return "\"type\":\"string\",\"value\":" + q(string((char*)p, strnlen((char*)p, 256)));
-    case kNkMAIDDataType_RangePtr: {
-        const NkMAIDRange* r = (const NkMAIDRange*)p;
-        double v = r->ulSteps < 2 ? r->lfValue : r->lfLower + r->ulValueIndex * (r->lfUpper - r->lfLower) / (r->ulSteps - 1);
-        return "\"type\":\"range\",\"value\":" + num(v) + ",\"min\":" + num(r->lfLower) + ",\"max\":" + num(r->lfUpper) + ",\"steps\":" + std::to_string(r->ulSteps);
+// ---------------------------------------------------------------- reading the camera's data
+struct Bytes {
+    const BYTE* p;
+    const BYTE* end;
+    explicit Bytes(const vector<BYTE>& v) : p(v.data()), end(v.data() + v.size()) {}
+    uint64_t u(int bytes) {
+        if (p + bytes > end) throw Fail{-3, "the camera's answer was shorter than expected"};
+        uint64_t v = 0;
+        memcpy(&v, p, bytes);
+        p += bytes;
+        return v;
     }
-    case kNkMAIDDataType_EnumPtr: {
-        const NkMAIDEnum* e = (const NkMAIDEnum*)p;
-        string o = "\"type\":\"enum\",\"index\":" + std::to_string(e->ulValue);
-        if (withChoices) o += ",\"element_type\":" + std::to_string(e->ulType) + ",\"choices\":" + elements(e->ulType, e->ulElements, e->wPhysicalBytes, e->pData);
-        return o;
+    string text() {                                    // a count of characters, then 16-bit characters
+        int n = (int)u(1);
+        std::wstring w;
+        for (int i = 0; i < n; i++) { wchar_t ch = (wchar_t)u(2); if (ch) w += ch; }
+        return utf8(w.c_str());
     }
-    default: return "\"type\":\"other\",\"code\":" + std::to_string((int)t);
-    }
+};
+
+static int widthOf(int type) {
+    switch (type) { case 1: case 2: return 1; case 3: case 4: return 2; case 5: case 6: return 4; case 7: case 8: return 8; }
+    return 0;
 }
 
-// ---------------------------------------------------------------- commands
-struct Fail { int code; string text; };
+// What the camera says about one of its settings.
+struct Desc {
+    int type = 0;
+    bool canSet = false;
+    uint64_t now = 0;
+    string nowText;
+    int form = 0;                                       // 1: a range, 2: a list of choices
+    uint64_t low = 0, high = 0, step = 1;
+    vector<uint64_t> values;
+    vector<string> texts;
+    bool isText() const { return type == 0xFFFF; }
+    int index() const {
+        for (size_t i = 0; i < (isText() ? texts.size() : values.size()); i++)
+            if (isText() ? texts[i] == nowText : values[i] == now) return (int)i;
+        return -1;
+    }
+};
 
-static void check(int r, const string& what) {
-    if (r != kNkMAIDResult_NoError) throw Fail{r, what + " failed"};
+static Desc describeProp(ULONG prop, const string& name) {
+    bool wideCode = prop > 0xFFFF;                      // newer settings have 32-bit numbers and their own commands
+    Reply r = mtpPatient("GetDevicePropDesc " + name, ReadData, wideCode ? OP_GetDevicePropDescEx : OP_GetDevicePropDesc, {prop});
+    mustBeOk(r, "reading " + name);
+    Bytes b(r.data);
+    Desc d;
+    b.u(wideCode ? 4 : 2);
+    d.type = (int)b.u(2);
+    d.canSet = b.u(1) != 0;
+    int w = widthOf(d.type);
+    if (!w && !d.isText()) throw Fail{-3, name + " has a kind of value this program can't read"};
+    auto one = [&](uint64_t& v, string& s) { if (d.isText()) s = b.text(); else v = b.u(w); };
+    uint64_t skip;
+    string skipText;
+    one(skip, skipText);                                // the factory default
+    one(d.now, d.nowText);
+    d.form = (int)b.u(1);
+    if (d.form == 1) { string s; one(d.low, s); one(d.high, s); one(d.step, s); }
+    if (d.form == 2) {
+        int n = (int)b.u(2);
+        for (int i = 0; i < n; i++) { uint64_t v = 0; string s; one(v, s); if (d.isText()) d.texts.push_back(s); else d.values.push_back(v); }
+    }
+    return d;
 }
 
-static string plain(const string& s) {              // "Shutter Speed" and "ShutterSpeed" are the same name
+static void setProp(ULONG prop, const string& name, const Desc& d, uint64_t v, const string& text) {
+    vector<BYTE> data;
+    if (d.isText()) {
+        std::wstring w = wide(text);
+        data.push_back((BYTE)(w.size() + 1));
+        for (wchar_t ch : w) { data.push_back((BYTE)(ch & 0xFF)); data.push_back((BYTE)(ch >> 8)); }
+        data.push_back(0); data.push_back(0);
+    } else {
+        data.resize(widthOf(d.type));
+        memcpy(data.data(), &v, data.size());
+    }
+    Reply r = mtpPatient("SetDevicePropValue " + name + " = " + (d.isText() ? text : std::to_string(v)), WriteData,
+                         prop > 0xFFFF ? OP_SetDevicePropValueEx : OP_SetDevicePropValue, {prop}, &data);
+    mustBeOk(r, "setting " + name);
+}
+
+// ---------------------------------------------------------------- settings, under the names the app has always used
+enum Kind { Number, Value, Bool, Shutter, Aperture, Iso, WhiteBalance, Quality, ImageSize, RawKind, Area, ExposureMode, FocusMode, Lens, MfStep, AfArea };
+
+struct Setting { string name; ULONG prop; Kind kind; };
+
+static const Setting SETTINGS[] = {
+    {"ShutterSpeed", 0xD100, Shutter},
+    {"Aperture", 0x5007, Aperture},
+    {"Sensitivity", 0xD0B4, Iso},
+    {"ISO Control", 0xD054, Bool},
+    {"WBMode", 0x5005, WhiteBalance},
+    {"WBTuneColorTempEx", 0xD01E, Number},
+    {"CompressionLevel", 0x5004, Quality},
+    {"Compress RAW Ex", 0xD016, RawKind},
+    {"CCD Data Mode", 0xD030, Area},
+    {"Image Size", 0x5003, ImageSize},
+    {"Save Media", 0xD10B, Value},
+    {"Exposure Mode", 0x500E, ExposureMode},
+    {"Focus Mode", 0xD061, FocusMode},
+    {"Vibration Reduction", 0xD138, Number},
+    {"Silent Mode", 0x1D011, Number},
+    {"Battery Level", 0x5001, Number},
+    {"LiveViewImageSize", 0xD1AC, Number},
+    {"LiveViewZoomArea", 0xD1BD, Number},
+    {"LiveViewStatus", 0xD1A2, Number},
+    {"LiveViewProhibit", 0xD1A4, Number},
+    {"Lens Information", 0, Lens},
+    {"MFDriveStep", 0, MfStep},
+    {"ContrastAFArea", 0, AfArea},
+};
+
+static long g_mfStep = 1;
+
+static string plain(const string& s) {                 // "Shutter Speed" and "ShutterSpeed" are the same name
     string o;
     for (unsigned char c : s) if (isalnum(c)) o += (char)tolower(c);
     return o;
 }
 
-static Cap findCap(const string& s) {
-    std::lock_guard<std::mutex> l(g_capLock);
-    const Cap* best = NULL;
+static Setting findSetting(const string& s) {
     string want = plain(s);
-    for (auto& k : g_caps) {
-        const Cap& c = k.second;
-        if (std::to_string(c.id) == s) return c;
-        // The SDK uses some names twice: prefer a value over an action, then the one that allows more.
-        if (plain(c.name) == want && (!best || (best->type == kNkMAIDCapType_Process && c.type != kNkMAIDCapType_Process) ||
-                                      (best->type != kNkMAIDCapType_Process && c.type != kNkMAIDCapType_Process && c.ops > best->ops && best->ops < 4)))
-            best = &c;
-    }
-    if (!best) throw Fail{-1, "this camera has no setting called " + s};
-    return *best;
+    for (const Setting& k : SETTINGS) if (plain(k.name) == want) return k;
+    char* end = NULL;                                   // any other setting of the camera, by its number: 0xD1A4
+    unsigned long code = strtoul(s.c_str(), &end, 0);
+    if (code >= 0x5000 && end && !*end) return {hex(code), code, Number};
+    throw Fail{-1, "this camera has no setting called " + s};
 }
 
-static string getValue(const Cap& c, bool choices) {
-    void* p = NULL;
-    eNkMAIDDataType t = kNkMAIDDataType_Null;
-    string out;
-    if (choices && (c.ops & kNkMAIDCapOperation_GetArray)) {
-        int r = sdk("GetCapability choices " + c.name, [&] { return pGet(c.id, kNkSDKGetSettingSupportedValueArray, p, t); });
-        if (r == 0 && p) out = describe(p, t, true);
-        freeValue(p, t);
-        p = NULL;
-        if (!out.empty()) return out;
+static string settingName(ULONG prop) {
+    for (const Setting& k : SETTINGS) if (k.prop == prop) return k.name;
+    return hex(prop);
+}
+
+struct Pair { uint64_t camera; long app; };
+// The camera's numbers -> the numbers the app has always shown for these settings.
+static const Pair RAW_KINDS[] = {{0, 2}, {1, 1}, {2, 0}, {3, 3}, {4, 4}};
+static const Pair AREAS[] = {{0, 3}, {2, 4}, {4, 8}, {5, 9}};
+static const Pair EXPOSURE_MODES[] = {{2, 0}, {3, 1}, {4, 2}, {1, 3}, {0x8010, 5}, {0x8050, 15}, {0x8051, 16}, {0x8052, 18}};
+static const Pair FOCUS_MODES[] = {{4, 0}, {0, 1}, {1, 2}, {5, 3}};
+
+template <size_t N> static string mapped(const Pair (&t)[N], uint64_t v) {
+    for (const Pair& p : t) if (p.camera == v) return std::to_string(p.app);
+    return std::to_string(1000 + v);                    // unknown to this program: still a distinct number
+}
+
+static string shutterLabel(uint64_t v) {
+    if (v == 0xFFFFFFFF) return "Bulb";
+    if (v == 0xFFFFFFFD) return "Time";
+    if (v == 0xFFFFFFFE) return "X-sync";
+    double top = (double)(v >> 16), bottom = (double)(v & 0xFFFF);
+    if (!top || !bottom) return std::to_string(v);
+    return top >= bottom ? num(top / bottom) : "1/" + num(bottom / top);
+}
+
+static string isoLabel(uint64_t v) {
+    switch (v) {
+    case 50: return "Lo1.0"; case 64: return "Lo0.7"; case 80: return "Lo0.3";
+    case 80000: return "Hi0.3"; case 102400: return "Hi0.7"; case 128000: return "Hi1.0"; case 204800: return "Hi1.7";
     }
-    int r = sdk("GetCapability " + c.name, [&] { return pGet(c.id, kNkSDKGetSettingValue, p, t); });
-    if (r || !p) { freeValue(p, t); throw Fail{r, "reading " + c.name + " failed"}; }
-    out = describe(p, t, choices);
-    logf("VALUE %s %.300s", c.name.c_str(), out.c_str());
-    freeValue(p, t);
+    return std::to_string(v);
+}
+
+static string whiteBalanceLabel(uint64_t v) {
+    switch (v) {
+    case 2: return "Auto"; case 4: return "Sunny"; case 5: return "Fluorescent"; case 6: return "Incandescent"; case 7: return "Flash";
+    case 0x8010: return "Cloudy"; case 0x8011: return "Shade"; case 0x8012: return "Color Temperature"; case 0x8013: return "Preset";
+    case 0x8016: return "Natural";
+    }
+    return std::to_string(v);
+}
+
+static string qualityLabel(uint64_t v) {
+    static const char* names[] = {"JPEG Basic", "JPEG Basic*", "JPEG Normal", "JPEG Normal*", "JPEG Fine", "JPEG Fine*", NULL, "RAW",
+                                  "RAW + JPEG Basic", "RAW + JPEG Basic*", "RAW + JPEG Normal", "RAW + JPEG Normal*", "RAW + JPEG Fine", "RAW + JPEG Fine*"};
+    return v < 14 && names[v] ? names[v] : std::to_string(v);
+}
+
+// One choice, as JSON: text in quotes, or a number.
+static string choice(Kind kind, const Desc& d, size_t i) {
+    if (d.isText()) {
+        static const char* letters[] = {"L", "M", "S"};
+        return q(kind == ImageSize && i < 3 ? string(letters[i]) + "(" + d.texts[i] + ")" : d.texts[i]);
+    }
+    uint64_t v = d.values[i];
+    switch (kind) {
+    case Shutter: return q(shutterLabel(v));
+    case Aperture: return q(num(v / 100.0));
+    case Iso: return q(isoLabel(v));
+    case WhiteBalance: return q(whiteBalanceLabel(v));
+    case Quality: return q(qualityLabel(v));
+    case RawKind: return mapped(RAW_KINDS, v);
+    case Area: return mapped(AREAS, v);
+    case ExposureMode: return mapped(EXPOSURE_MODES, v);
+    case FocusMode: return mapped(FOCUS_MODES, v);
+    default: return std::to_string(v);
+    }
+}
+
+static uint64_t readNumber(ULONG prop, const string& name) { return describeProp(prop, name).now; }
+
+static string lensText() {
+    if (!readNumber(0xD0E1, "LensSort")) return "no lens";
+    double fa = readNumber(0xD0E3, "LensFocalMin") / 100.0, fb = readNumber(0xD0E4, "LensFocalMax") / 100.0;
+    double aa = readNumber(0xD0E5, "LensApatureMin") / 100.0, ab = readNumber(0xD0E6, "LensApatureMax") / 100.0;
+    uint64_t f = readNumber(0xD0E2, "LensTypeF");       // only says something for an F-mount lens on the adapter
+    return num(fa) + (fb != fa ? "-" + num(fb) : "") + "/F" + num(aa) + (ab != aa ? "-" + num(ab) : "") + (f & 2 ? "G" : f & 1 ? "D" : "");
+}
+
+static string getValue(const Setting& s, bool choices) {
+    if (s.kind == Lens) return "\"type\":\"string\",\"value\":" + q(lensText());
+    if (s.kind == MfStep) return "\"type\":\"range\",\"value\":" + std::to_string(g_mfStep) + ",\"min\":1,\"max\":32767,\"steps\":32767";
+    if (s.kind == AfArea) throw Fail{-1, s.name + " can only be set"};
+    Desc d = describeProp(s.prop, s.name);
+    string out;
+    if (s.kind == Bool) out = string("\"type\":\"bool\",\"value\":") + (d.now ? "true" : "false");
+    else if (s.kind == Value || (d.form != 1 && d.form != 2)) out = d.isText() ? "\"type\":\"string\",\"value\":" + q(d.nowText) : "\"type\":\"unsigned\",\"value\":" + std::to_string(d.now);
+    else if (d.form == 1)
+        out = "\"type\":\"range\",\"value\":" + std::to_string(d.now) + ",\"min\":" + std::to_string(d.low) + ",\"max\":" + std::to_string(d.high) +
+              ",\"steps\":" + std::to_string(d.step ? (d.high - d.low) / d.step + 1 : 0);
+    else {
+        size_t n = d.isText() ? d.texts.size() : d.values.size();
+        out = "\"type\":\"enum\",\"index\":" + std::to_string(d.index());
+        if (choices) {
+            out += ",\"choices\":[";
+            for (size_t i = 0; i < n; i++) out += (i ? "," : "") + choice(s.kind, d, i);
+            out += "]";
+        }
+    }
+    logf("VALUE %s %.300s", s.name.c_str(), out.c_str());
     return out;
 }
 
-static void setValue(const Cap& c, const string& v) {
-    int r = 0;
-    string what = "SetCapability " + c.name + " = " + v;
-    switch (c.type) {
-    case kNkMAIDCapType_Enum: {
-        NkMAIDEnum e = {0};
-        void* p = NULL;
-        eNkMAIDDataType t = kNkMAIDDataType_Null;
-        r = sdk("GetCapability " + c.name, [&] { return pGet(c.id, kNkSDKGetSettingValue, p, t); });
-        if (r || !p || t != kNkMAIDDataType_EnumPtr) { freeValue(p, t); throw Fail{r, "reading " + c.name + " failed"}; }
-        e = *(NkMAIDEnum*)p;
-        freeValue(p, t);
-        e.ulValue = strtoul(v.c_str(), NULL, 10);           // an index into the choices
-        e.pData = NULL;
-        r = sdk(what, [&] { return pSet(c.id, &e, kNkMAIDDataType_EnumPtr); });
-        break;
-    }
-    case kNkMAIDCapType_Range: {
-        void* p = NULL;
-        eNkMAIDDataType t = kNkMAIDDataType_Null;
-        r = sdk("GetCapability " + c.name, [&] { return pGet(c.id, kNkSDKGetSettingValue, p, t); });
-        if (r || !p || t != kNkMAIDDataType_RangePtr) { freeValue(p, t); throw Fail{r, "reading " + c.name + " failed"}; }
-        NkMAIDRange g = *(NkMAIDRange*)p;
-        freeValue(p, t);
-        double x = atof(v.c_str());
-        if (x < g.lfLower || x > g.lfUpper) throw Fail{-1, c.name + " must be " + num(g.lfLower) + " to " + num(g.lfUpper)};
-        if (g.ulSteps < 2) g.lfValue = x;
-        else g.ulValueIndex = (ULONG)((x - g.lfLower) * (g.ulSteps - 1) / (g.lfUpper - g.lfLower) + 0.5);
-        r = sdk(what, [&] { return pSet(c.id, &g, kNkMAIDDataType_RangePtr); });
-        break;
-    }
-    case kNkMAIDCapType_Boolean: {
-        unsigned char b = v == "1" || v == "true";
-        r = sdk(what, [&] { return pSet(c.id, &b, kNkMAIDDataType_BooleanPtr); });
-        break;
-    }
-    case kNkMAIDCapType_Integer: {
-        SLONG n = atol(v.c_str());
-        r = sdk(what, [&] { return pSet(c.id, &n, kNkMAIDDataType_IntegerPtr); });
-        break;
-    }
-    case kNkMAIDCapType_Unsigned: {
-        ULONG n = strtoul(v.c_str(), NULL, 10);
-        r = sdk(what, [&] { return pSet(c.id, &n, kNkMAIDDataType_UnsignedPtr); });
-        break;
-    }
-    case kNkMAIDCapType_Point: {                            // "x,y"
-        NkMAIDPoint pt = {0, 0};
-        if (sscanf_s(v.c_str(), "%d,%d", &pt.x, &pt.y) != 2) throw Fail{-1, c.name + " needs x,y"};
-        r = sdk(what, [&] { return pSet(c.id, &pt, kNkMAIDDataType_PointPtr); });
-        break;
-    }
-    default: throw Fail{-1, c.name + " can't be set by this program"};
-    }
-    check(r, "setting " + c.name);
+static void changeAfArea(long x, long y) {
+    mustBeOk(mtpPatient("ChangeAfArea " + std::to_string(x) + "," + std::to_string(y), NoData, OP_ChangeAfArea, {(ULONG)x, (ULONG)y}), "moving the focus point");
 }
 
-static string autofocusAt(long x, long y, int timeoutMs) {
-    Cap area = findCap("ContrastAFArea"), af = findCap("ContrastAF");
-    NkMAIDPoint pt = {(SLONG)x, (SLONG)y};
-    check(sdk("SetCapability ContrastAFArea = " + std::to_string(x) + "," + std::to_string(y),
-              [&] { return pSet(area.id, &pt, kNkMAIDDataType_PointPtr); }), "moving the focus point");
-    ULONG v = kNkMAIDContrastAF_Start;
-    check(sdk("SetCapability ContrastAF = start", [&] { return pSet(af.id, &v, kNkMAIDDataType_UnsignedPtr); }), "starting autofocus");
-    ULONGLONG t0 = GetTickCount64();
-    for (;;) {
-        Sleep(50);
-        void* p = NULL;
-        eNkMAIDDataType t = kNkMAIDDataType_Null;
-        int r = sdk("GetCapability ContrastAF", [&] { return pGet(af.id, kNkSDKGetSettingValue, p, t); });
-        ULONG s = !r && p && t == kNkMAIDDataType_UnsignedPtr ? *(ULONG*)p : kNkMAIDContrastAF_Busy;
-        freeValue(p, t);
-        logf("AF    state %lu", s);
-        if (s != kNkMAIDContrastAF_Busy)
-            return string("\"focused\":") + (s == kNkMAIDContrastAF_OK ? "true" : "false") + ",\"state\":" + std::to_string(s) +
-                   ",\"ms\":" + std::to_string(GetTickCount64() - t0);
-        if (GetTickCount64() - t0 > (ULONGLONG)timeoutMs) {
-            v = kNkMAIDContrastAF_Stop;
-            sdk("SetCapability ContrastAF = stop", [&] { return pSet(af.id, &v, kNkMAIDDataType_UnsignedPtr); });
-            throw Fail{-1, "autofocus did not finish in time"};
+static void setValue(const Setting& s, const string& v) {
+    if (s.kind == Lens) throw Fail{-1, s.name + " can't be set"};
+    if (s.kind == MfStep) {
+        long n = atol(v.c_str());
+        if (n < 1 || n > 32767) throw Fail{-1, "MFDriveStep must be 1 to 32767"};
+        g_mfStep = n;
+        return;
+    }
+    if (s.kind == AfArea) {                             // "x,y"
+        long x = 0, y = 0;
+        if (sscanf_s(v.c_str(), "%ld,%ld", &x, &y) != 2) throw Fail{-1, s.name + " needs x,y"};
+        changeAfArea(x, y);
+        return;
+    }
+    Desc d = describeProp(s.prop, s.name);
+    if (!d.canSet) throw Fail{-1, s.name + " can't be changed from the computer now"};
+    if (s.kind == Bool) { setProp(s.prop, s.name, d, v == "1" || v == "true", ""); return; }
+    if (s.kind != Value && d.form == 2) {               // a place in the list of choices
+        char* end = NULL;
+        unsigned long i = strtoul(v.c_str(), &end, 10);
+        size_t n = d.isText() ? d.texts.size() : d.values.size();
+        if (!end || *end || i >= n) throw Fail{-1, s.name + " needs a place in its list of choices, 0 to " + std::to_string(n ? n - 1 : 0)};
+        setProp(s.prop, s.name, d, d.isText() ? 0 : d.values[i], d.isText() ? d.texts[i] : "");
+        return;
+    }
+    if (d.isText()) { setProp(s.prop, s.name, d, 0, v); return; }
+    double x = atof(v.c_str());
+    if (d.form == 1 && (x < (double)d.low || x > (double)d.high)) throw Fail{-1, s.name + " must be " + std::to_string(d.low) + " to " + std::to_string(d.high)};
+    setProp(s.prop, s.name, d, (uint64_t)(x + 0.5), "");
+}
+
+// ---------------------------------------------------------------- what the camera reports by itself
+static std::mutex g_sigLock;
+static vector<ULONG> g_added;                           // pictures waiting in the camera's memory, oldest first
+static int g_captureComplete = 0;
+
+// Collects the camera's events. Returns false if it could not ask.
+static bool pollEvents() {
+    Reply r = mtp("GetEventEx", ReadData, OP_GetEventEx, {}, NULL, true);
+    if (FAILED(r.hr) || r.code != RC_OK) return false;
+    try {
+        Bytes b(r.data);
+        ULONG n = (ULONG)b.u(4);
+        for (ULONG i = 0; i < n; i++) {
+            ULONG code = (ULONG)b.u(2), count = (ULONG)b.u(2), first = 0;
+            for (ULONG k = 0; k < count; k++) { ULONG v = (ULONG)b.u(4); if (!k) first = v; }
+            if (code == EV_ObjectAddedInSdram) {
+                logf("EVENT a picture is ready in the camera's memory, handle 0x%08lx", first);
+                std::lock_guard<std::mutex> l(g_sigLock);
+                g_added.push_back(first);
+            } else if (code == EV_CaptureCompleteRecInSdram) {
+                logf("EVENT capture complete");
+                std::lock_guard<std::mutex> l(g_sigLock);
+                g_captureComplete++;
+            } else if (code == EV_DevicePropChanged) {
+                string name = settingName(first);
+                logf("EVENT value changed: %s", name.c_str());
+                packet('J', "{\"event\":\"value\",\"name\":" + q(name) + "}");
+            } else {
+                logf("EVENT 0x%04lx data %lu", code, first);
+                packet('J', "{\"event\":\"camera\",\"code\":" + std::to_string(code) + ",\"data\":" + std::to_string(first) + "}");
+            }
         }
-    }
+    } catch (const Fail&) { return false; }
+    return true;
 }
 
-// The SDK answers as soon as the camera has accepted a move, while the lens is still moving. This waits for the
-// camera to say that it has finished, and returns how the move ended.
-// Asking too often is a risk in itself (each command is a chance for the SDK to fail), so sleep first, for about as
-// long as the work should take.
-static int waitReady(int firstMs, int timeoutMs) {
-    Cap ready = findCap("DeviceReady");
+// ---------------------------------------------------------------- waiting for the camera to finish
+// The camera answers a "start" command as soon as it has begun. This asks until it has finished, and returns how it
+// ended. Sleeps first, for about as long as the work should take.
+static ULONG waitReady(int firstMs, int timeoutMs, const string& what) {
     ULONGLONG t0 = GetTickCount64();
     Sleep(firstMs);
     for (;;) {
-        int r = sdk("StartOperation DeviceReady", [&] { return pStart(ready.id, NULL, NULL); });
-        if (r != kNkMAIDResult_DeviceBusy) return r;
-        if (GetTickCount64() - t0 > (ULONGLONG)timeoutMs) throw Fail{r, "the camera was still busy after " + std::to_string(timeoutMs) + " ms"};
+        Reply r = mtp("DeviceReady", NoData, OP_DeviceReady);
+        if (FAILED(r.hr)) mustBeOk(r, what);
+        if (r.code != RC_Busy) return r.code;
+        if (GetTickCount64() - t0 > (ULONGLONG)timeoutMs) throw Fail{(int)RC_Busy, what + ": the camera was still busy after " + std::to_string(timeoutMs) + " ms"};
         Sleep(25);
     }
 }
 
-// Moves the focus by a number of drive steps. Reaching the end of the lens's travel isn't an error: "end" says so.
-static string moveFocus(bool nearer, long steps) {
-    Cap size = findCap("MFDriveStep"), drive = findCap("MFDrive");
-    setValue(size, std::to_string(steps));
-    ULONG dir = nearer ? kNkMAIDMFDrive_InfinityToClosest : kNkMAIDMFDrive_ClosestToInfinity;
-    ULONGLONG t0 = GetTickCount64();
-    int r = sdk(string("SetCapability MFDrive ") + (nearer ? "nearer " : "further ") + std::to_string(steps),
-                [&] { return pSet(drive.id, &dir, kNkMAIDDataType_UnsignedPtr); });
-    if (r == kNkMAIDResult_NoError) r = waitReady(min(200, 30 + (int)(5 * sqrt((double)steps))), 15000);        // measured: 10 steps 47 ms, 200 120 ms, 500 160 ms
-    if (r != kNkMAIDResult_NoError && r != kNkMAIDResult_MFDriveEnd) throw Fail{r, "moving the focus failed"};
-    return string("\"end\":") + (r == kNkMAIDResult_MFDriveEnd ? "true" : "false") + ",\"ms\":" + std::to_string(GetTickCount64() - t0);
+// ---------------------------------------------------------------- live view
+static std::atomic<bool> g_live{false}, g_quit{false};
+static std::atomic<unsigned> g_frameNo{0}, g_frameSent{0};
+static std::atomic<ULONGLONG> g_frameTick{0};
+
+static unsigned be16(const BYTE* p) { return (p[0] << 8) | p[1]; }
+static unsigned be32(const BYTE* p) { return ((unsigned)p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3]; }
+
+// A live view picture is 1024 bytes about the picture, big-endian, then a JPEG.
+static void sendFrame(const vector<BYTE>& d) {
+    if (d.size() < 1026) return;
+    const BYTE* h = d.data();
+    size_t head = be32(h + 8), len = be32(h + 12);
+    if (head < 1024 || head + len > d.size() || len < 4) { head = 1024; len = d.size() - 1024; }
+    unsigned no = ++g_frameNo;
+    char j[700];
+    sprintf_s(j, "{\"n\":%u,\"total\":[%u,%u],\"area\":[%u,%u],\"centre\":[%u,%u],\"jpeg\":[%u,%u],"
+              "\"af_size\":[%u,%u],\"af_centre\":[%u,%u],\"focused\":%d,\"af_drive\":%d,\"af_enable\":%d,"
+              "\"rotation\":%d,\"temperature\":%d,\"time_left\":%u}", no,
+              be16(h + 16), be16(h + 18), be16(h + 20), be16(h + 22), be16(h + 24), be16(h + 26), be16(h + 28), be16(h + 30),
+              be16(h + 48), be16(h + 50), be16(h + 52), be16(h + 54), h[42], h[41], h[40], h[839], h[853], be32(h + 816));
+    uint32_t jl = (uint32_t)strlen(j);
+    packet('F', string((char*)&jl, 4) + j, h + head, len);
+    g_frameTick = GetTickCount64();
+    g_frameSent++;
 }
 
-static string capture(const string& folder, bool af, int timeoutMs) {
-    { std::lock_guard<std::mutex> l(g_sigLock); g_saved.clear(); g_captureComplete = g_captureFailed = 0; }
-    std::wstring w = wide(folder);
-    if (w.size() >= 1024) throw Fail{-1, "the folder name is too long"};
-    MAIDShootingStructure* s = (MAIDShootingStructure*)calloc(1, sizeof(MAIDShootingStructure));
-    s->ShootingType = kNkSDKShootingTypeSingle;
-    s->bAutoFocus = af;
-    wcscpy_s(s->ImageSavePath, w.c_str());
+static void liveViewLoop() {
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    ULONGLONG last = 0, t0 = 0, gap = 0, lastEvents = 0;
+    unsigned n = 0;
+    while (!g_quit) {
+        ULONGLONG now = GetTickCount64();
+        if (g_connected && now - lastEvents >= 500) {       // settings changed on the camera itself, and so on
+            lastEvents = now;
+            pollEvents();
+        }
+        if (!g_live || !g_connected) { Sleep(40); last = 0; t0 = 0; continue; }
+        Reply r = mtp("GetLiveViewImageEx", ReadData, OP_GetLiveViewImageEx, {}, NULL, true);
+        if (FAILED(r.hr) || r.code != RC_OK) { Sleep(FAILED(r.hr) ? 500 : 60); continue; }     // busy while a picture is taken
+        now = GetTickCount64();
+        if (last && now - last > gap) gap = now - last;
+        if (!last || now - last > 500) logf("LIVE  frame after %llu ms", last ? now - last : 0);
+        last = now;
+        n++;
+        if (!t0) t0 = now;
+        if (now - t0 >= 10000) {
+            logf("LIVE  %u frames in %.1f s (%.1f fps), longest gap %llu ms", n, (now - t0) / 1000.0, n * 1000.0 / (now - t0), gap);
+            t0 = now; n = 0; gap = 0;
+        }
+        sendFrame(r.data);
+        Sleep(5);                                       // lets a waiting command in
+    }
+}
+
+static bool remoteLiveViewOn() { return readNumber(0xD1A2, "LiveViewStatus") != 0; }
+
+static void stopLiveView() {
+    g_live = false;
+    mustBeOk(mtpPatient("EndLiveView", NoData, OP_EndLiveView), "stopping live view");
+    waitReady(30, 5000, "stopping live view");
+}
+
+static void startLiveView() {
+    // After a failure the camera can still be in the old session's live view.
+    if (remoteLiveViewOn()) {
+        logf("NOTE  live view was already on: stopping it first");
+        stopLiveView();
+    }
+    mustBeOk(mtpPatient("StartLiveView", NoData, OP_StartLiveView), "starting live view");
+    ULONG r = waitReady(50, 10000, "starting live view");
+    if (r != RC_OK) throw Fail{(int)r, string("starting live view failed: ") + answerName(r) + " (" + hex(r) + ")"};
+    g_live = true;
+}
+
+// ---------------------------------------------------------------- focus
+static string autofocusAt(long x, long y, int timeoutMs) {
+    changeAfArea(x, y);
     ULONGLONG t0 = GetTickCount64();
-    int r = sdk("StartShooting single, autofocus " + string(af ? "on" : "off") + ", " + folder, [&] { return pShoot(*s, NULL, NULL); });
-    free(s);
-    check(r, "taking the picture");
-    std::unique_lock<std::mutex> l(g_sigLock);
-    bool done = g_sig.wait_for(l, std::chrono::milliseconds(timeoutMs), [] { return g_captureFailed || (g_captureComplete && !g_saved.empty()); });
-    if (g_captureFailed) throw Fail{g_captureFailed, "the camera reported that the picture was not saved"};
-    if (!done) throw Fail{-1, g_saved.empty() ? "no picture arrived in time" : "the camera did not report that the capture was complete"};
+    mustBeOk(mtpPatient("AfDrive", NoData, OP_AfDrive), "starting autofocus");
+    ULONG r;
+    try { r = waitReady(100, timeoutMs, "autofocus"); }
+    catch (const Fail&) {
+        mtp("AfDriveCancel", NoData, OP_AfDriveCancel);
+        throw Fail{-1, "autofocus did not finish in time"};
+    }
+    if (r != RC_OK && r != RC_OutOfFocus) throw Fail{(int)r, string("autofocus failed: ") + answerName(r) + " (" + hex(r) + ")"};
+    return string("\"focused\":") + (r == RC_OK ? "true" : "false") + ",\"state\":" + std::to_string(r) + ",\"ms\":" + std::to_string(GetTickCount64() - t0);
+}
+
+// Moves the focus by a number of drive steps. Reaching the end of the lens's travel isn't an error: "end" says so.
+static string moveFocus(bool nearer, long steps) {
+    ULONGLONG t0 = GetTickCount64();
+    Reply s = mtpPatient(string("MfDrive ") + (nearer ? "nearer " : "further ") + std::to_string(steps), NoData, OP_MfDrive, {nearer ? 1UL : 2UL, (ULONG)steps});
+    ULONG r = s.code;
+    if (FAILED(s.hr)) mustBeOk(s, "moving the focus");
+    if (r == RC_OK) r = waitReady(min(200, 30 + (int)(5 * sqrt((double)steps))), 15000, "moving the focus");   // measured: 10 steps 47 ms, 200 120 ms, 500 160 ms
+    bool end = r == RC_MfDriveEnd || r == RC_MfDriveShort;
+    if (r != RC_OK && !end) throw Fail{(int)r, string("moving the focus failed: ") + answerName(r) + " (" + hex(r) + ")"};
+    return string("\"end\":") + (end ? "true" : "false") + ",\"ms\":" + std::to_string(GetTickCount64() - t0);
+}
+
+// ---------------------------------------------------------------- pictures
+// Fetches one picture from the camera's memory into folder, under the camera's own file name. Returns the name.
+static string fetchPicture(ULONG handle, const std::wstring& folder) {
+    Reply info = mtpPatient("GetObjectInfo " + hex(handle), ReadData, OP_GetObjectInfo, {handle});
+    mustBeOk(info, "asking about the picture");
+    if (info.data.size() < 54) throw Fail{-3, "the camera's description of the picture is too short"};
+    uint32_t size = 0;
+    memcpy(&size, info.data.data() + 8, 4);
+    vector<BYTE> rest(info.data.begin() + 52, info.data.end());
+    Bytes b(rest);
+    string name = b.text();
+    if (name.empty() || name.find_first_of("\\/:*?\"<>|") != string::npos) name = "picture.nef";
+    Reply pic = mtp("GetObject " + hex(handle) + " " + name + ", " + std::to_string(size) + " bytes", ReadData, OP_GetObject, {handle});
+    mustBeOk(pic, "fetching the picture");
+    if (size && pic.data.size() != size) throw Fail{-3, "the picture arrived with " + std::to_string(pic.data.size()) + " bytes instead of " + std::to_string(size)};
+    std::wstring path = folder + L"\\" + wide(name);
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) throw Fail{-4, "could not create " + utf8(path.c_str()) + " (Windows error " + std::to_string(GetLastError()) + ")"};
+    DWORD w = 0;
+    BOOL ok = WriteFile(f, pic.data.data(), (DWORD)pic.data.size(), &w, NULL) && w == pic.data.size();
+    DWORD err = GetLastError();
+    CloseHandle(f);
+    if (!ok) { DeleteFileW(path.c_str()); throw Fail{-4, "could not write " + utf8(path.c_str()) + " (Windows error " + std::to_string(err) + ")"}; }
+    logf("SAVED %s", utf8(path.c_str()).c_str());
+    packet('J', "{\"event\":\"saved\",\"path\":" + q(name) + "}");
+    return name;
+}
+
+// Takes one exposure into the camera's memory and fetches what it made (two files for RAW + JPEG).
+static string capture(const string& folder, bool af, int timeoutMs) {
+    std::wstring w = wide(folder);
+    DWORD attr = GetFileAttributesW(w.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)) throw Fail{-1, "there is no folder " + folder};
+    pollEvents();
+    { std::lock_guard<std::mutex> l(g_sigLock); g_added.clear(); g_captureComplete = 0; }
+    ULONGLONG t0 = GetTickCount64();
+    Reply s = af ? mtpPatient("AfAndCaptureRecInSdram", NoData, OP_AfAndCaptureRecInSdram)
+                 : mtpPatient("InitiateCaptureRecInSdram", NoData, OP_InitiateCaptureRecInSdram, {0xFFFFFFFF});
+    mustBeOk(s, "taking the picture");
+    vector<string> files;
+    ULONGLONG completeAt = 0;
+    for (;;) {
+        // The whole command list stays locked here, so no live view picture is asked for in between.
+        if (!pollEvents()) Sleep(100);
+        ULONG handle = 0;
+        bool complete;
+        {
+            std::lock_guard<std::mutex> l(g_sigLock);
+            if (!g_added.empty()) { handle = g_added.front(); g_added.erase(g_added.begin()); }
+            complete = g_captureComplete > 0;
+        }
+        if (handle) { files.push_back(fetchPicture(handle, w)); continue; }
+        if (complete && !files.empty()) break;
+        if (complete && !completeAt) completeAt = GetTickCount64();
+        if (complete && GetTickCount64() - completeAt > 2000) throw Fail{-1, "the camera finished the exposure but offered no picture"};
+        if (GetTickCount64() - t0 > (ULONGLONG)timeoutMs) {
+            if (!files.empty()) { logf("NOTE  the camera did not report that the capture was complete"); break; }
+            Reply r = mtp("DeviceReady", NoData, OP_DeviceReady);
+            throw Fail{(int)r.code, string("no picture arrived in time; the camera says: ") + answerName(r.code) + " (" + hex(r.code) + ")"};
+        }
+        Reply r = mtp("DeviceReady", NoData, OP_DeviceReady, {}, NULL, true);
+        if (SUCCEEDED(r.hr) && r.code != RC_OK && r.code != RC_Busy && r.code != RC_SilentBusy && r.code != RC_BulbBusy)
+            throw Fail{(int)r.code, string("taking the picture failed: ") + answerName(r.code) + " (" + hex(r.code) + ")"};
+        Sleep(20);
+    }
     string o = "\"files\":[";
-    for (size_t i = 0; i < g_saved.size(); i++) o += (i ? "," : "") + q(g_saved[i]);
+    for (size_t i = 0; i < files.size(); i++) o += (i ? "," : "") + q(files[i]);
     return o + "],\"ms\":" + std::to_string(GetTickCount64() - t0);
 }
 
-static string listDevices() {
-    LPNkMAIDEnumDevices d = NULL;
-    check(sdk("EnumDevices", [&] { return pDevices(d, NULL, NULL); }), "listing cameras");
-    string o = "\"devices\":[";
-    for (ULONG i = 0; d && d->pDeviceData && i < d->ulElements; i++) {
-        const NkMAIDDeviceInfo& v = d->pDeviceData[i];
-        o += string(i ? "," : "") + "{\"id\":" + std::to_string(v.ID) + ",\"name\":" + q(string(v.Name, strnlen(v.Name, 64))) +
-             ",\"available\":" + (v.Availability ? "true" : "false") + ",\"used_by_pid\":" + std::to_string(v.ulConnectedPID) +
-             ",\"version\":" + q(string(v.Version, strnlen(v.Version, 64))) + "}";
-    }
-    if (d) { free(d->pDeviceData); free(d); }
-    return o + "]";
-}
+// ---------------------------------------------------------------- commands
+static vector<Found> g_found;
 
 static string run(const vector<string>& a) {
     const string& c = a[1];
     auto arg = [&](size_t i) -> string { if (a.size() <= i + 1) throw Fail{-1, c + ": missing argument"}; return a[i + 1]; };
     if (c == "ping") return "\"pid\":" + std::to_string(GetCurrentProcessId()) + ",\"connected\":" + (g_connected ? "true" : "false");
-    if (c == "devices") return listDevices();
+    if (c == "devices") {
+        g_found = findCameras();
+        string o = "\"devices\":[";
+        for (size_t i = 0; i < g_found.size(); i++)
+            o += string(i ? "," : "") + "{\"id\":" + std::to_string(i) + ",\"name\":" + q(g_found[i].name) + ",\"available\":true,\"used_by_pid\":0,\"version\":\"\"}";
+        return o + "]";
+    }
     if (c == "connect") {
-        LPNkMAIDEnumCapInfo info = NULL;
-        ULONG id = strtoul(arg(1).c_str(), NULL, 10);
-        check(sdk("ConnectDevice " + arg(1), [&] { return pConnect(id, &info); }), "connecting");
-        for (ULONG i = 0; info && i < info->ulCapCount; i++) storeCap(&info->pCapArray[i], false);
-        if (info) { free(info->pCapArray); free(info); }
+        size_t i = strtoul(arg(1).c_str(), NULL, 10);
+        if (g_found.empty()) g_found = findCameras();
+        if (i >= g_found.size()) throw Fail{-1, "no camera found"};
+        if (g_connected) throw Fail{-1, "already connected"};
+        openCamera(g_found[i].id);
+        // A picture left in the camera's memory by a session that ended badly would be offered again now: delete it.
+        Reply r = mtpPatient("DeleteImagesInSdram all", NoData, OP_DeleteImagesInSdram, {0});
+        if (FAILED(r.hr)) { closeCamera(); mustBeOk(r, "talking to the camera"); }
+        pollEvents();
+        { std::lock_guard<std::mutex> l(g_sigLock); g_added.clear(); g_captureComplete = 0; }
         g_connected = true;
-        std::lock_guard<std::mutex> l(g_capLock);
-        return "\"settings\":" + std::to_string(g_caps.size());
+        return "\"settings\":" + std::to_string(sizeof SETTINGS / sizeof *SETTINGS) + ",\"memory_cleared\":" + q(hex(r.code));
     }
     if (c == "disconnect") {
-        int r = sdk("DisconnectDevice", [&] { return pDisconnect(); });
+        g_live = false;
         g_connected = false;
-        { std::lock_guard<std::mutex> l(g_capLock); g_caps.clear(); }
-        check(r, "disconnecting");
+        closeCamera();
         return "";
     }
+    if (!g_connected && c != "test-crash" && c != "test-hang") throw Fail{-1, "not connected to a camera"};
     if (c == "caps") {
-        std::lock_guard<std::mutex> l(g_capLock);
         string o = "\"caps\":[";
         bool first = true;
-        for (auto& k : g_caps) {
-            o += string(first ? "" : ",") + "{\"id\":" + std::to_string(k.first) + ",\"name\":" + q(k.second.name) + ",\"type\":" +
-                 std::to_string(k.second.type) + ",\"ops\":" + std::to_string(k.second.ops) + "}";
+        for (const Setting& k : SETTINGS) {
+            o += string(first ? "" : ",") + "{\"id\":" + std::to_string(k.prop) + ",\"name\":" + q(k.name) + ",\"type\":" + std::to_string((int)k.kind) + ",\"ops\":6}";
             first = false;
         }
         return o + "]";
     }
-    if (c == "get") return getValue(findCap(arg(1)), false);
-    if (c == "choices") return getValue(findCap(arg(1)), true);
-    if (c == "set") { setValue(findCap(arg(1)), arg(2)); return ""; }
-    if (c == "lvstart") {
-        // After a crash the camera can still be in the old session's live view, and the SDK then refuses to start it.
-        eNkMAIDLVStatus s = eNkMAIDLVStatus_OFF;
-        if (sdk("GetLiveViewStatus", [&] { return pLVStatus(s); }) == 0 && s == eNkMAIDLVStatus_ON_RemoteLV) {
-            logf("NOTE  live view was already on: stopping it first");
-            sdk("StopLiveView", [&] { return pStopLV(NULL, NULL); });
-            for (int i = 0; i < 40; i++) {
-                Sleep(50);
-                if (sdk("GetLiveViewStatus", [&] { return pLVStatus(s); }) == 0 && s != eNkMAIDLVStatus_ON_RemoteLV) break;
-            }
-        }
-        check(sdk("StartLiveView", [&] { return pStartLV(NULL, NULL); }), "starting live view");
-        return "";
-    }
-    if (c == "lvstop") { check(sdk("StopLiveView", [&] { return pStopLV(NULL, NULL); }), "stopping live view"); return ""; }
+    if (c == "get") return getValue(findSetting(arg(1)), false);
+    if (c == "choices") return getValue(findSetting(arg(1)), true);
+    if (c == "set") { setValue(findSetting(arg(1)), arg(2)); return ""; }
+    if (c == "lvstart") { startLiveView(); return ""; }
+    if (c == "lvstop") { stopLiveView(); return ""; }
     if (c == "lvstatus") {
-        eNkMAIDLVStatus s = eNkMAIDLVStatus_OFF;
-        check(sdk("GetLiveViewStatus", [&] { return pLVStatus(s); }), "reading the live view state");
-        std::lock_guard<std::mutex> l(g_lvLock);
-        return "\"status\":" + std::to_string((int)s) + ",\"frames\":" + std::to_string(g_frameNo) + ",\"sent\":" + std::to_string(g_frameSent) +
-               ",\"since_last_ms\":" + std::to_string(g_frameTick ? (long long)(GetTickCount64() - g_frameTick) : -1);
+        ULONGLONG tick = g_frameTick;
+        return "\"status\":" + std::to_string(remoteLiveViewOn() ? 1 : 0) + ",\"frames\":" + std::to_string(g_frameNo.load()) + ",\"sent\":" + std::to_string(g_frameSent.load()) +
+               ",\"since_last_ms\":" + std::to_string(tick ? (long long)(GetTickCount64() - tick) : -1);
     }
     if (c == "af") return autofocusAt(atol(arg(1).c_str()), atol(arg(2).c_str()), 10000);
     if (c == "focus") {                                 // focus near|far STEPS
         long n = atol(arg(2).c_str());
-        if ((arg(1) != "near" && arg(1) != "far") || n < 1) throw Fail{-1, "focus needs near or far, and at least 1 step"};
+        if ((arg(1) != "near" && arg(1) != "far") || n < 1 || n > 32767) throw Fail{-1, "focus needs near or far, and 1 to 32767 steps"};
         return moveFocus(arg(1) == "near", n);
     }
     if (c == "capture") return capture(arg(1), arg(2) == "1", 60000);
+    if (c == "mtp") {                                   // mtp OPERATION [PARAMETER ...]: any command without data
+        vector<ULONG> p;
+        for (size_t i = 2; i + 1 < a.size(); i++) p.push_back(strtoul(a[i + 1].c_str(), NULL, 0));
+        ULONG op = strtoul(arg(1).c_str(), NULL, 0);
+        Reply r = mtp("raw " + hex(op), NoData, op, p);
+        if (FAILED(r.hr)) mustBeOk(r, "the command");
+        return "\"response\":" + q(hex(r.code));
+    }
     // For testing recovery without waiting for a real failure:
     if (c == "test-crash") { logf("TEST  crash requested"); abort(); }
     if (c == "test-hang") { logf("TEST  hang requested"); Sleep(INFINITE); }
     throw Fail{-1, "unknown command " + c};
-}
-
-template <class T> static void load(HMODULE m, T& f, const char* name) {
-    f = (T)GetProcAddress(m, name);
-    if (!f) { logf("FATAL %s is missing from the SDK", name); packet('J', "{\"event\":\"fatal\",\"error\":" + q(string(name) + " is missing from the SDK") + "}"); quitNow(2); }
 }
 
 static void fatal(const string& s) {
@@ -642,85 +955,34 @@ static void fatal(const string& s) {
     quitNow(2);
 }
 
-// ---------------------------------------------------------------- a command without the SDK
-static int mtpFail(const char* what, HRESULT hr) {
-    printf("{\"ok\":false,\"error\":\"%s\",\"hresult\":\"0x%08lx\"}\n", what, (unsigned long)hr);
-    return 1;
-}
-
+// ---------------------------------------------------------------- one command from the command line
 static int mtpCommand(int argc, wchar_t** argv) {
-    HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    if (FAILED(hr)) return mtpFail("starting COM", hr);
-    IPortableDeviceManager* mgr = NULL;
-    hr = CoCreateInstance(CLSID_PortableDeviceManager, NULL, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&mgr));
-    if (FAILED(hr)) return mtpFail("listing devices", hr);
-    DWORD n = 0;
-    mgr->GetDevices(NULL, &n);
-    vector<PWSTR> ids(n ? n : 1, NULL);
-    if (n && FAILED(hr = mgr->GetDevices(ids.data(), &n))) return mtpFail("listing devices", hr);
-    PWSTR id = NULL;
-    for (DWORD i = 0; i < n && !id; i++) {
-        std::wstring low = ids[i];
-        for (auto& ch : low) ch = towlower(ch);
-        if (low.find(L"vid_04b0") != std::wstring::npos) id = ids[i];           // Nikon's USB vendor number
+    if (FAILED(CoInitializeEx(NULL, COINIT_MULTITHREADED))) { printf("{\"ok\":false,\"error\":\"starting COM\"}\n"); return 1; }
+    try {
+        vector<Found> cams = findCameras();
+        if (cams.empty()) throw Fail{-1, "no Nikon camera found"};
+        openCamera(cams[0].id);
+        ULONG op = wcstoul(argv[2], NULL, 0);
+        vector<ULONG> p;
+        for (int i = 3; i < argc; i++) p.push_back(wcstoul(argv[i], NULL, 0));
+        Reply r = mtpRaw(NoData, op, p);
+        if (FAILED(r.hr)) { char b[120]; sprintf_s(b, "%s (Windows error 0x%08lx)", r.where, (unsigned long)r.hr); throw Fail{-2, b}; }
+        string vals;
+        for (size_t i = 0; i < r.params.size(); i++) vals += (i ? "," : "") + std::to_string(r.params[i]);
+        // 0x2001 is "OK"; 0x2019 "busy". The others are in the camera's command document.
+        printf("{\"ok\":%s,\"operation\":\"0x%04lx\",\"response\":\"0x%04lx\",\"values\":[%s]}\n", r.code == RC_OK ? "true" : "false", op, r.code, vals.c_str());
+        closeCamera();
+        return r.code == RC_OK ? 0 : 1;
+    } catch (const Fail& f) {
+        printf("{\"ok\":false,\"error\":%s}\n", q(f.text).c_str());
+        return 1;
     }
-    if (!id) return mtpFail("no Nikon camera found", 0);
-
-    IPortableDeviceValues* client = NULL;
-    IPortableDevice* dev = NULL;
-    IPortableDeviceValues* cmd = NULL;
-    IPortableDevicePropVariantCollection* params = NULL;
-    if (FAILED(hr = CoCreateInstance(CLSID_PortableDeviceValues, NULL, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&client))) ||
-        FAILED(hr = CoCreateInstance(CLSID_PortableDeviceFTM, NULL, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dev))) ||
-        FAILED(hr = CoCreateInstance(CLSID_PortableDeviceValues, NULL, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&cmd))) ||
-        FAILED(hr = CoCreateInstance(CLSID_PortableDevicePropVariantCollection, NULL, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&params))))
-        return mtpFail("preparing the command", hr);
-    client->SetStringValue(WPD_CLIENT_NAME, L"nikcam");
-    client->SetUnsignedIntegerValue(WPD_CLIENT_MAJOR_VERSION, 1);
-    client->SetUnsignedIntegerValue(WPD_CLIENT_MINOR_VERSION, 0);
-    client->SetUnsignedIntegerValue(WPD_CLIENT_REVISION, 0);
-    if (FAILED(hr = dev->Open(id, client))) return mtpFail("opening the camera", hr);
-
-    ULONG op = wcstoul(argv[2], NULL, 0);
-    cmd->SetGuidValue(WPD_PROPERTY_COMMON_COMMAND_CATEGORY, WPD_COMMAND_MTP_EXT_EXECUTE_COMMAND_WITHOUT_DATA_PHASE.fmtid);
-    cmd->SetUnsignedIntegerValue(WPD_PROPERTY_COMMON_COMMAND_ID, WPD_COMMAND_MTP_EXT_EXECUTE_COMMAND_WITHOUT_DATA_PHASE.pid);
-    cmd->SetUnsignedIntegerValue(WPD_PROPERTY_MTP_EXT_OPERATION_CODE, op);
-    for (int i = 3; i < argc; i++) {
-        PROPVARIANT v;
-        PropVariantInit(&v);
-        v.vt = VT_UI4;
-        v.ulVal = wcstoul(argv[i], NULL, 0);
-        params->Add(&v);
-    }
-    cmd->SetIPortableDevicePropVariantCollectionValue(WPD_PROPERTY_MTP_EXT_OPERATION_PARAMS, params);
-    IPortableDeviceValues* res = NULL;
-    if (FAILED(hr = dev->SendCommand(0, cmd, &res))) return mtpFail("sending the command", hr);
-    HRESULT done = E_FAIL;
-    res->GetErrorValue(WPD_PROPERTY_COMMON_HRESULT, &done);
-    if (FAILED(done)) return mtpFail("the driver refused the command", done);
-    ULONG code = 0;
-    res->GetUnsignedIntegerValue(WPD_PROPERTY_MTP_EXT_RESPONSE_CODE, &code);
-    string out = "[";
-    IPortableDevicePropVariantCollection* back = NULL;
-    if (SUCCEEDED(res->GetIPortableDevicePropVariantCollectionValue(WPD_PROPERTY_MTP_EXT_RESPONSE_PARAMS, &back)) && back) {
-        DWORD k = 0;
-        back->GetCount(&k);
-        for (DWORD i = 0; i < k; i++) {
-            PROPVARIANT v;
-            PropVariantInit(&v);
-            if (SUCCEEDED(back->GetAt(i, &v))) out += (i ? "," : "") + std::to_string(v.ulVal);
-        }
-    }
-    // 0x2001 is "OK"; 0x2019 "busy". The others are in the camera's command document.
-    printf("{\"ok\":%s,\"operation\":\"0x%04lx\",\"response\":\"0x%04lx\",\"values\":%s]}\n", code == 0x2001 ? "true" : "false", op, code, out.c_str());
-    dev->Close();
-    return code == 0x2001 ? 0 : 1;
 }
 
 int wmain(int argc, wchar_t** argv) {
     if (argc >= 3 && !wcscmp(argv[1], L"mtp")) return mtpCommand(argc, argv);
-    if (argc < 3) { fwprintf(stderr, L"usage: nikcam SDK_BINARY_FOLDER LOG_FILE\n"); return 2; }
-    // Keep the real stdout for packets only; anything the SDK prints goes nowhere.
+    if (argc < 2) { fwprintf(stderr, L"usage: nikcam LOG_FILE\n"); return 2; }
+    // Keep the real stdout for packets only.
     DuplicateHandle(GetCurrentProcess(), GetStdHandle(STD_OUTPUT_HANDLE), GetCurrentProcess(), &g_out, 0, FALSE, DUPLICATE_SAME_ACCESS);
     FILE* nul;
     freopen_s(&nul, "NUL", "w", stdout);
@@ -731,41 +993,12 @@ int wmain(int argc, wchar_t** argv) {
     WerSetFlags(WER_FAULT_REPORTING_NO_UI);
     SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
 
-    g_log = CreateFileW(argv[2], FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, 0, NULL);
-    logf("START nikcam pid %lu, built " __DATE__ " " __TIME__, GetCurrentProcessId());
+    g_log = CreateFileW(argv[argc - 1], FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, 0, NULL);
+    logf("START nikcam (direct MTP, no Nikon SDK) pid %lu, built " __DATE__ " " __TIME__, GetCurrentProcessId());
+    HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    if (FAILED(hr)) fatal("Windows could not start COM, error " + std::to_string(hr));
 
-    std::wstring dir = argv[1];
-    SetDllDirectoryW(dir.c_str());                      // the SDK loads its other DLLs by name
-    HMODULE m = LoadLibraryW((dir + L"\\ControlServiceLayer.dll").c_str());
-    if (!m) fatal("could not load the Nikon SDK (Windows error " + std::to_string(GetLastError()) + ") from " + utf8(argv[1]));
-    load(m, pInit, "InitializeSDK");
-    load(m, pFree, "FreeSDK");
-    load(m, pConnect, "ConnectDevice");
-    load(m, pDisconnect, "DisconnectDevice");
-    load(m, pStartLV, "StartLiveView");
-    load(m, pStopLV, "StopLiveView");
-    load(m, pLVStatus, "GetLiveViewStatus");
-    load(m, pSetLog, "SetLoggingLevel");
-    load(m, pShoot, "StartShooting");
-    load(m, pGet, "GetCapability");
-    load(m, pSet, "SetCapability");
-    load(m, pDevices, "EnumDevices");
-    load(m, pStart, "StartOperation");
-    load(m, pSavePath, "SetImageVideoSavePath");
-
-    sdk("SetLoggingLevel", [&] { return pSetLog(kkNkSDKLogLevel_Error); });
-    NkMAIDCSCallback cb = {0};
-    cb.pUIReqProc = (LPNKFUNC)onUIRequest;
-    cb.pfnEventProc = (LPNKFUNC)onEvent;
-    cb.pProgressProc = (LPNKFUNC)onProgress;
-    cb.pDataProc = (LPNKFUNC)onData;
-    cb.pLiveViewDataProc = (LPNKFUNC)onFrame;
-    LPNkMAIDEnumDevices devs = NULL;
-    int r = sdk("InitializeSDK", [&] { return pInit(onAlloc, onFree, &cb, &devs, NULL); });
-    if (devs) { free(devs->pDeviceData); free(devs); }
-    if (r) fatal("the Nikon SDK did not start, error " + std::to_string(r));
-
-    std::thread sender(frameSender);
+    std::thread live(liveViewLoop);
     packet('J', "{\"event\":\"ready\",\"pid\":" + std::to_string(GetCurrentProcessId()) + "}");
 
     char line[8192];
@@ -779,6 +1012,7 @@ int wmain(int argc, wchar_t** argv) {
         string id = "{\"id\":" + q(a[0]);
         if (a[1] == "quit") { packet('J', id + ",\"ok\":true}"); break; }
         try {
+            std::lock_guard<std::recursive_mutex> l(g_mtp);    // a command runs whole, without live view pictures in between
             string x = run(a);
             packet('J', id + ",\"ok\":true" + (x.empty() ? "" : "," + x) + "}");
         } catch (const Fail& f) {
@@ -786,11 +1020,10 @@ int wmain(int argc, wchar_t** argv) {
             packet('J', id + ",\"ok\":false,\"code\":" + std::to_string(f.code) + ",\"error\":" + q(f.text) + "}");
         }
     }
-    if (g_connected) sdk("DisconnectDevice", [&] { return pDisconnect(); });
-    sdk("FreeSDK", [&] { return pFree(); });
-    { std::lock_guard<std::mutex> l(g_lvLock); g_quit = true; }
-    g_lvSig.notify_all();
-    sender.join();
+    g_quit = true;
+    live.join();
+    if (g_live && g_connected) mtp("EndLiveView", NoData, OP_EndLiveView);
+    closeCamera();
     logf("END");
     return 0;
 }

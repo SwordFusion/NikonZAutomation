@@ -113,7 +113,7 @@ def plan_stack(near, far, step, extra=2):
 def run_stack(cam, folder, name, start, step, slices, settle_ms=300, tries=3, on_progress=None, cancel=None, notes=None):
     """Takes one focus stack, nearest slice first. cancel: a threading.Event, looked at between slices.
 
-    If the SDK fails during the stack, the slices taken so far go to folder/incomplete and the stack is taken again from
+    If the camera process fails during the stack, the slices taken so far go to folder/incomplete and the stack is taken again from
     the beginning. Returns what is also saved as folder/name.json."""
     if step < 1 or slices < 2 or start < 0 or settle_ms < 0:
         raise ValueError("a stack needs a start of 0 or more, a step of 1 or more, and at least 2 slices")
@@ -147,7 +147,7 @@ def run_stack(cam, folder, name, start, step, slices, settle_ms=300, tries=3, on
             if not isinstance(e, CameraRestarted) or attempt == tries:
                 raise
             failed.append(str(e))
-            say(0, slices, "the SDK failed: taking the stack again")
+            say(0, slices, "the camera program failed: taking the stack again")
     info = {"name": name, "taken": datetime.now().isoformat(timespec="seconds"), "start": start, "step": step, "slices": slices,
             "settle_ms": settle_ms, "seconds": round(time.time() - t0, 1), "failures": failed,
             "settings": {n: cam.label(n) for n in SETTINGS},

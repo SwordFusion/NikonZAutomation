@@ -7,7 +7,8 @@
     cam.autofocus_at(x, y)              # in the live view's own coordinates (info["total"])
     cam.close()
 
-The Nikon SDK can crash or hang. When it does, the process is replaced, the camera reconnected, every
+The camera process sends the camera's own commands through Windows; it does not use Nikon's SDK, which crashed
+and hung at random. Should the process still crash or hang, it is replaced, the camera reconnected, every
 setting changed through set() restored and checked, and live view turned back on. A command that was
 running at that moment raises CameraRestarted: the caller decides whether it's safe to repeat.
 
@@ -31,11 +32,9 @@ from . import nef, processes
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXE = os.path.join(ROOT, "build", "nikcam.exe")
-SDK = os.environ.get("NIKON_SDK_BIN") or os.path.join(ROOT, "build", "nikon")
 LOCAL = os.path.join(ROOT, ".local")
 LOGS = os.path.join(LOCAL, "logs")
 FAILURES = os.path.join(LOCAL, "failures")
-SDK_LOGS = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Nikon", "NXTether")
 
 # How long a command may take before the process counts as hung (seconds).
 TIMEOUTS = {"connect": 30, "devices": 15, "disconnect": 15, "lvstart": 15, "lvstop": 15, "af": 20, "capture": 75, "quit": 15}
@@ -49,7 +48,7 @@ _numbers = itertools.count(1)
 
 
 class CameraError(RuntimeError):
-    """The camera or the SDK refused a command."""
+    """The camera refused a command."""
 
     def __init__(self, text, code=None):
         super().__init__(text)
@@ -78,7 +77,7 @@ class _Process:
         self.ids = itertools.count(1)
         self.ready, self.dead = threading.Event(), threading.Event()
         self.fatal = None
-        self.p = subprocess.Popen([EXE, SDK, self.log], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        self.p = subprocess.Popen([EXE, self.log], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.DEVNULL, cwd=os.path.dirname(EXE),
                                   creationflags=subprocess.CREATE_NO_WINDOW)
         threading.Thread(target=self._read, daemon=True).start()
@@ -169,10 +168,10 @@ def _tail(src, dst, size=5_000_000):
 def clear_memory(timeout=20):
     """Deletes the pictures that the camera still holds in its memory, waiting to be collected.
 
-    A picture is left there when its transfer never finished, for example because the SDK failed. The SDK then hangs
-    soon after it connects (reproduced 4 times out of 5, 2026-12-17), or connects but never gets another picture.
-    The SDK has no command for this on the Z5 II, so nikcam sends the camera's own (DeleteImagesInSdram, 0x90C3, with
-    0 for "all") through Windows, without loading the SDK. Never raises: returns {"ok": bool, "response" or "error"}."""
+    A picture is left there when its transfer never finished. The camera then offers it again to the next program
+    that connects. nikcam deletes them itself each time it connects; this does the same from outside, with the
+    camera's DeleteImagesInSdram command (0x90C3, with 0 for "all"), for when the camera process isn't running.
+    Never raises: returns {"ok": bool, "response" or "error"}."""
     try:
         out = subprocess.run([EXE, "mtp", "0x90C3", "0"], capture_output=True, text=True, timeout=timeout,
                              creationflags=subprocess.CREATE_NO_WINDOW).stdout
@@ -204,22 +203,22 @@ class Camera:
             self._frame_cv.notify_all()
 
     def _start(self):
-        """Starts the camera process. A leftover one from an earlier session would make the SDK hang, so end those first."""
+        """Starts the camera process. A leftover one from an earlier session would still hold the camera, so end those first."""
         for pid, how in processes.end_leftovers(os.path.basename(EXE)):
             self._status(f"a camera process from an earlier session was still there: {how}")
         p = _Process(self._event, self._on_frame)
         if not p.ready.wait(START_TIMEOUT) or p.dead.is_set():
-            if p.fatal:                                 # it said what's wrong, such as a missing SDK file
+            if p.fatal:                                 # it said what's wrong
                 self._end(p)
                 raise CameraDown(p.fatal)
             self._proc = p
             self._collect(("start",))
             self._proc = None
-            raise CameraDown("the Nikon SDK hung while starting" if self.failures[-1]["kind"] == "hang" else "the Nikon SDK crashed while starting")
+            raise CameraDown("the camera process hung while starting" if self.failures[-1]["kind"] == "hang" else "the camera process crashed while starting")
         self._proc = p
 
     def _end(self, p):
-        """Makes sure a camera process is really gone, also when the SDK is stuck in its own cleanup."""
+        """Makes sure a camera process is really gone, also when it is stuck."""
         how = processes.end(p.p.pid, os.path.basename(EXE))
         if how not in ("gone", "ended"):
             self._status(f"the camera process would not end: {how}")
@@ -248,7 +247,7 @@ class Camera:
             if msg is not None:
                 return msg
             self._recover(words)
-            raise CameraRestarted(f"the Nikon SDK failed during '{words[0]}'; the camera process was restarted")
+            raise CameraRestarted(f"the camera process failed during '{words[0]}' and was restarted")
 
     # ------------------------------------------------------------ recovery
     def _collect(self, words):
@@ -260,7 +259,7 @@ class Camera:
                 p.p.wait(15)                            # Windows may still be writing its dump
             except subprocess.TimeoutExpired:
                 pass
-        kind = "hang" if hung else "killed" if p.p.returncode == 1 else "crash"     # 1: ended by another program, not by the SDK
+        kind = "hang" if hung else "killed" if p.p.returncode == 1 else "crash"     # 1: ended by another program
         folder = os.path.join(FAILURES, datetime.now().strftime("%Y-%m-%dT%H-%M-%S") + "_" + kind)
         os.makedirs(folder, exist_ok=True)
         dump = None
@@ -280,11 +279,6 @@ class Camera:
                 time.sleep(0.25)
         if os.path.exists(p.log):
             _tail(p.log, os.path.join(folder, "nikcam.log"))
-        for f in sorted(glob.glob(os.path.join(SDK_LOGS, "Log_*.log")), key=os.path.getmtime)[-1:]:
-            try:
-                _tail(f, os.path.join(folder, "sdk.log"))
-            except OSError:
-                pass
         info = {"when": datetime.now().isoformat(timespec="seconds"), "kind": kind,
                 "command": list(map(str, words)), "exit_code": f"{(p.p.returncode or 0) & 0xFFFFFFFF:#010x}",
                 "ran_for_s": round(time.time() - p.started, 1), "camera": self.device, "live_view": self._live,
@@ -295,7 +289,7 @@ class Camera:
         return folder
 
     def _recover(self, words):
-        self._status("the Nikon SDK failed; restarting it")
+        self._status("the camera process failed; restarting it")
         folder = self._collect(words)
         last = None
         for attempt in range(1, MAX_RESTARTS + 1):
@@ -330,10 +324,10 @@ class Camera:
             if time.time() > deadline:
                 raise CameraError("no camera found: check that it's on, connected by USB, and not used by another program")
             time.sleep(0.5)
-        self.memory_cleared = clear_memory()
-        if not self.memory_cleared.get("ok"):
-            self._status(f"couldn't clear the camera's memory: {self.memory_cleared.get('error') or self.memory_cleared.get('response')}")
-        self._must("connect", devs[0]["id"])
+        answer = self._must("connect", devs[0]["id"]).get("memory_cleared")     # nikcam deletes pictures left in the camera's memory
+        self.memory_cleared = {"ok": answer == "0x2001", "response": answer}
+        if not self.memory_cleared["ok"]:
+            self._status(f"couldn't clear the camera's memory: {answer}")
         self.device = devs[0]
 
     def open(self):
@@ -532,7 +526,7 @@ class Camera:
                 r = self.command("capture", incoming, int(bool(autofocus)))
                 if len(r["files"]) != 1:
                     raise CameraError(f"expected one file, got {len(r['files'])}")
-                src = os.path.join(incoming, os.path.basename(r["files"][0]))       # the SDK gives only the name
+                src = os.path.join(incoming, os.path.basename(r["files"][0]))       # only the name comes back
             except CameraRestarted:
                 got = os.listdir(incoming)              # the picture may have arrived just before the failure
                 if len(got) != 1:

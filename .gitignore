@@ -1,4 +1,4 @@
-# Nikon SDK: only its runtime files are shared, inside bin/nikcam.zip. Never commit its documents, headers or samples.
+# Nikon SDK: the app doesn't use it. Never commit it, or its documents, headers or samples.
 /NikonSDKv2/
 *.dll
 MaidLayer.config

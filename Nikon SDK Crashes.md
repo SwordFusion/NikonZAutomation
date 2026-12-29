@@ -2,6 +2,8 @@
 
 A record of the crashes inside Nikon's Remote SDK that this project has run into, with the evidence for each. Crashes caused on purpose to test recovery are not listed.
 
+**The app no longer uses this SDK.** Since 2026-12-19 the camera program sends the camera's own commands through Windows Portable Devices instead ([README](README.md#talking-to-the-camera-without-nikons-sdk)). This record is kept for anyone else building on the SDK. "What this app does" below describes the earlier, SDK-based version.
+
 ## Summary
 
 | | |

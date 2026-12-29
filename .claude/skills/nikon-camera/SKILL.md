@@ -52,11 +52,11 @@ The tools come from the `nikon` MCP server of nikcontrol. If they're missing, th
 
 | Message | What to do |
 |---|---|
-| "the camera process was restarted" | The Nikon SDK crashed, and the camera is already back. Repeat the call. |
+| "the camera process was restarted" | The camera program failed, and the camera is already back. Repeat the call. |
 | "could not bring the camera back" | Ask the user to switch the camera off and on, then `connect`. |
 | "the camera is busy" | Something is running. Use `get_job`. Don't cancel someone else's job without asking. |
 | "could not focus" | Choose a spot with more detail or light. Smooth, mirror-like areas can't be focused on. |
 | "already exists" | Choose another name, or use `"number": true`. Nothing is ever overwritten. |
 | Odd behaviour without an error | `restart_camera` once. Then `get_diagnostics`. |
 
-A stack that the SDK interrupts is taken again by itself, and the result lists it under `failures`. That's not a problem. If failures keep coming, tell the user and give the folder from `get_diagnostics`.
+A stack that a failure of the camera program interrupts is taken again by itself, and the result lists it under `failures`. That's not a problem. If failures keep coming, tell the user and give the folder from `get_diagnostics`.

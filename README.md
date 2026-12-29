@@ -6,7 +6,8 @@ Control a Nikon Z5 II from a Windows PC over USB: live view, focusing, focus sta
 
 It was built for long, unattended jobs with many focus stacks, so it puts two things first:
 - **Repeatable focus.** Every stack starts from the lens's own end stop, so errors don't build up from one stack to the next.
-- **Surviving crashes.** Nikon's SDK sometimes crashes. The app restarts it, restores your settings and carries on, usually in about 10 seconds.
+- **No Nikon SDK.** It sends the camera's own USB commands through Windows. Nikon's SDK crashed and hung at random; none of it is loaded here.
+- **Surviving failures.** The part that talks to the camera runs as a process of its own. If it ever fails, the app restarts it, restores your settings and carries on within seconds.
 
 | If you want to... | Go to |
 |---|---|
@@ -14,7 +15,7 @@ It was built for long, unattended jobs with many focus stacks, so it puts two th
 | Use the window | [The window](#the-window) |
 | Connect an AI agent or a script | [The MCP server](#the-mcp-server) |
 | Understand focus stacking | [How focus stacking works](#how-focus-stacking-works) |
-| Build something on Nikon's SDK | [Nikon SDK problems and workarounds](#nikon-sdk-problems-and-workarounds) |
+| Know why it doesn't use Nikon's SDK | [Talking to the camera without Nikon's SDK](#talking-to-the-camera-without-nikons-sdk) |
 | Use it **as an agent** | [AGENTS.md](AGENTS.md): setup, connecting, and the operating guide |
 
 > **Status:** working and tested on one setup: a Z5 II with firmware 1.20 and an AF-S Micro 60mm f/2.8G on an FTZ adapter, on Windows 11. Other Nikon cameras haven't been tried. See [what's missing](#whats-missing).
@@ -46,10 +47,9 @@ It connects by itself and shows live view.
 | Step | By hand |
 |---|---|
 | Installs the Python packages into `.venv` | `python -m pip install -r requirements.txt` |
-| Unpacks `bin\nikcam.zip` into `build`: the camera program, and the Nikon files it needs | Unzip it there yourself |
-| Copies the SDK's three configuration files to the only folder the SDK reads them from, in your Windows profile. Existing ones are backed up, because other programs built on this SDK use them too. | `tools\install-sdk-config.ps1` |
+| Unpacks `bin\nikcam.zip` into `build`: the camera program | Unzip it there yourself |
 
-**To build the camera program yourself,** you need the Nikon Remote SDK v2 [from Nikon](https://sdk.nikonimaging.com/apply/), unpacked so that `NikonSDKv2\Module\Win\HeaderFile` exists, and Visual Studio with the **Desktop development with C++** workload. Then run `setup.ps1 -Build`.
+**To build the camera program yourself,** you need Visual Studio with the **Desktop development with C++** workload, nothing from Nikon. Then run `setup.ps1 -Build`.
 
 </details>
 
@@ -146,7 +146,7 @@ To stop it, press Ctrl+C there.
 | `get_preview` | Show a saved picture, or part of it |
 | `check_image` | Sharpness, resolution, and clipping from the raw data |
 | `check_stack` | Which slice is sharpest at each point |
-| `get_diagnostics` | Recent SDK failures, where their logs are, and whether the camera's memory could be cleared at the last connect |
+| `get_diagnostics` | Recent failures of the camera program (still listed as `sdk_failures`), where their logs are, and whether the camera's memory could be cleared at the last connect |
 
 ### Example: a focus stack from start to finish
 
@@ -178,7 +178,7 @@ check_stack {"folder": "run1", "name": "stack_001", "points": [[4075, 1737], [53
 - **Files are never overwritten.** With `"number": true`, the next free number is added to the name.
 - **Notes** are saved next to the pictures as JSON. Use them for things the camera doesn't know, such as a slider position.
 - **Errors** say what's wrong and, where possible, what would work. For example: `iso can't be 101 now. Choices: 100, 125, 160...`
-- **If the SDK crashes,** actions that are safe to repeat are repeated automatically. Otherwise the error says the camera was restarted, and you can try again.
+- **If the camera program fails,** actions that are safe to repeat are repeated automatically. Otherwise the error says the camera was restarted, and you can try again.
 
 ### The skill
 [.claude/skills/nikon-camera/SKILL.md](.claude/skills/nikon-camera/SKILL.md) tells an agent how to use these tools well: the order of steps, how to choose a step size, how to spare the lens, and what to do when something fails. Claude Code loads it by itself in this folder. Copy `.claude/skills/nikon-camera` into another project, or into your personal skills folder, to use it there.
@@ -208,7 +208,7 @@ The same three spots at full detail:
 
 ### Why stacks drift, and how this avoids it
 
-The SDK can't say where the lens is focused. It can only move the focus by a number of motor steps, and **each separate move ends about 2 steps short**. Go out in eight small moves and back in one large one, and the lens doesn't return to where it started. Repeat that for a hundred stacks, and the subject is no longer in any of them.
+The app doesn't ask the camera where the lens is focused. It moves the focus by a number of motor steps, and **each separate move ends about 2 steps short**. Go out in eight small moves and back in one large one, and the lens doesn't return to where it started. Repeat that for a hundred stacks, and the subject is no longer in any of them.
 
 So every stack here starts from a place that can always be found again, the lens's near end stop:
 
@@ -286,43 +286,60 @@ python tools\merge_stack.py c:\images\run1\stack_001.json
 | "could not focus" | Choose a spot with more visible detail, or add light. |
 | Focus commands fail | Set the camera to AF-S, and the lens switch to A or M/A. |
 | Live view is black | It shows the real exposure. Raise the ISO, open the aperture, or use a slower shutter speed. |
-| "the camera process was restarted" | The SDK crashed, and the camera is already back. Try again. |
+| "the camera process was restarted" | The camera program failed, and the camera is already back. Try again. |
 | "could not bring the camera back" | Switch the camera off and on, then connect again. |
 | "the camera is busy" | Something is running. `get_job` shows what, and `cancel_job` stops it. |
 | A connection is refused as "not allowed" | It came from a web page. Use a program on this computer, with the address `127.0.0.1`. |
 
-Each SDK failure leaves a folder in `.local\failures` with our log, the SDK's log, the settings at the time and a memory dump. `python tools\read_crash.py <folder>` prints what happened, without a debugger.
+Each failure of the camera program leaves a folder in `.local\failures` with its log, the settings at the time and a memory dump. `python tools\read_crash.py <folder>` prints what happened, without a debugger.
 
 **Before sharing a failure folder:** memory dumps can contain private data.
 
 ---
 
-## Nikon SDK problems and workarounds
+## Talking to the camera without Nikon's SDK
 
-These come from building this app on **Remote SDK v2.2.0** with a Z5 II. They're observations, not Nikon's documentation, and other versions may differ.
+The first version of this app was built on Nikon's **Remote SDK v2.2.0**. That SDK failed too often for long unattended jobs:
 
-### Crashes and hangs
-
-| Problem | What this app does |
+| What happened | How often |
 |---|---|
-| **The SDK crashes at random.** It uses an object that has already been freed, on one of its own threads, usually while live view is on. Four times in the first 35 minutes of running time. Details: [Nikon SDK Crashes](Nikon%20SDK%20Crashes.md). | The SDK runs in a process of its own. After a crash it's replaced, and the settings, zoom and live view are restored. |
-| **It can hang while closing.** Windows then can't end the process, and every new one hangs while starting. Switching the camera off and on doesn't help. | The process ends without running the SDK's cleanup. If one still gets stuck, its last threads are ended directly. Leftovers are cleared before connecting. |
-| **A picture left in the camera's memory makes the SDK hang** right after it connects. That happens when a transfer never finished, for example because the SDK failed during it. It's reproducible: 5 of 5 tries. One such hang left the camera unable to deliver pictures until it was switched off and on. | Before every connect, it tells the camera to delete what it still holds. The SDK has no command for that on the Z5 II, so the camera program sends the camera's own (`0x90C3`) through Windows, without the SDK. 0 hangs in 7 tries. Details: [hang 3](Nikon%20SDK%20Crashes.md#hang-3-a-picture-left-in-the-cameras-memory-reproducible). |
-| **After a crash, the camera is still in live view,** and the SDK refuses to start it again. | Any leftover live view is stopped first. |
+| It crashed inside its own USB code, using an object it had already freed | 4 times in the first 35 minutes of running time, and again later |
+| It hung while a picture was being transferred, and the camera then delivered no pictures until it was switched off and on | once, 3.5 hours into a run |
+| It hung right after connecting whenever a picture was still waiting in the camera's memory | 5 of 5 tries |
+| It hung in its own cleanup when the program ended | several times |
 
-### "Done" doesn't mean done
+The details, with call stacks, are in [Nikon SDK Crashes](Nikon%20SDK%20Crashes.md). Nikon's code can't be fixed from outside, so the camera program no longer loads it.
 
-| Problem | What this app does |
+**What it does instead.** A camera on USB speaks a standard protocol, MTP, with the maker's own commands added. Windows has a driver for it and a programming interface, Windows Portable Devices. `nikcam.exe` sends the Z5 II's commands through that interface: read and change a setting, take a picture into the camera's memory and fetch it, start live view and fetch its pictures, move the focus, autofocus at a point. Nothing from Nikon is loaded or shipped.
+
+| | With Nikon's SDK | Now |
+|---|---|---|
+| Files of Nikon's needed to run | 7, plus 3 configuration files in the Windows profile | none |
+| Connecting | 1.1 s (the middle of 41 connects in its logs) | 0.1 s |
+| Live view | about 10 pictures a second (its logs, over two days) | 30 or more a second |
+| One RAW picture, from the command to the file on disk | not measured | 0.7 s |
+| A 7-slice focus stack, including going to the start | not measured | 9 s |
+
+Tested on one Z5 II (firmware 1.20): 60 pictures in a row with live view on, with no failure. It hasn't yet run for the many hours the SDK version did, so the recovery described below is still in place.
+
+### What to know when using these commands
+
+| The camera's behaviour | What this app does |
 |---|---|
-| **A focus move is reported as done while the lens is still moving.** The next command then fails as busy, or a picture is taken in motion. | After each move, it asks the camera whether it's ready, and waits until it is. |
+| **A "start" command is answered as soon as the work has begun.** That goes for focus moves, autofocus, live view and pictures. | After each one, it asks the camera whether it's ready, and waits until it is. |
+| **The camera answers "busy" for a moment after some commands.** | It tries again for up to 3 seconds. |
 | **A changed setting takes a moment to take effect.** Reading it back too early gives the old value. | It reads the setting until the new value shows up, and reports an error if it doesn't. |
+| **A picture that was never fetched stays in the camera's memory,** and is offered again to whatever connects next. | It tells the camera to delete what it still holds each time it connects. |
+| **After a failure, the camera is still in live view.** | Any leftover live view is stopped before starting it. |
 | **After zooming, the next few live view pictures are still the old ones.** | It waits for the first picture at the new zoom. |
+| **The camera reports that a picture is ready only when asked for its events.** | While a picture is being taken, it asks about every 20 ms. Otherwise twice a second, which is also how it notices a dial being turned. |
+| **The facts in front of each live view picture are big-endian,** unlike everything else the camera sends. | It reads them that way. |
 
 ### Focus
 
 | Problem | What this app does |
 |---|---|
-| **There's no way to read the focus position.** | It counts steps from the near end stop. |
+| **Positions aren't read from the camera.** | It counts steps from the near end stop. |
 | **Each separate move falls about 2 steps short.** | It goes out to the start in one long move. |
 | **Where the lens stops at the end depends on where it came from.** | It touches the stop twice. |
 | **Focus commands don't work in manual focus.** | They need an AF mode, so pictures are taken without refocusing unless you ask for it. |
@@ -331,13 +348,10 @@ These come from building this app on **Remote SDK v2.2.0** with a Z5 II. They're
 
 | Problem | What this app does |
 |---|---|
-| Pictures may go only to the memory card, depending on the camera's state. | It sets "save to computer" every time it connects. |
-| The event for a saved picture gives a file name without its folder. | Each picture is saved to a temporary folder of its own, checked, and only then given its final name. |
+| Pictures may go only to the memory card, depending on the camera's state. | It always takes pictures into the camera's memory and fetches them, and sets "save to computer" every time it connects. |
 | With a macro lens, the list of f-numbers shifts as the focus changes, because the camera shows the effective aperture. | It restores the aperture by its value, not its place in the list. |
-| Live view pictures arrive in a 700 KB buffer that is mostly padding. | It cuts them off at the end of the JPEG. |
 | The focus box position isn't reported while zoomed in. | It shows no box, instead of a wrong one. |
-| Some settings share a name, and JPEG sizes are described with another camera's resolution. | It picks the one that can be set, and shows only L, M or S. |
-| The SDK writes its own log, tens of megabytes an hour, to `%LOCALAPPDATA%\Nikon\NXTether`. | Nothing yet: delete old ones yourself now and then. |
+| Some settings report other numbers than Nikon's SDK did for the same choice. | It translates them, so saved profiles and scripts keep working. |
 
 ---
 
@@ -349,13 +363,13 @@ flowchart LR
     M["MCP clients<br/>agents, scripts"] --> S
     S["Camera service<br/><i>server.py, service.py</i>"] --> C["Supervisor<br/><i>camera.py</i>"]
     C -->|restarts it<br/>when it fails| P["Camera process<br/><i>nikcam.cpp</i>"]
-    P --> K["Nikon SDK"] --> Z["Z5 II"]
+    P --> K["Windows Portable Devices"] --> Z["Z5 II"]
 ```
 
 | File | What it's for |
 |---|---|
-| `camera/nikcam.cpp` | The only program that loads the SDK. It takes one command at a time, and logs every SDK call before and after it. With `mtp` as its first argument, it sends one raw command to the camera without loading the SDK. |
-| `bin/nikcam.zip` | The same program, ready to run, with the Nikon files it needs. After changing the source, update it with `build.ps1 -Package`. |
+| `camera/nikcam.cpp` | The only program that talks to the camera. It takes one command at a time, and logs every command to the camera before and after it. With `mtp` as its first argument, it sends one raw command and prints the answer. |
+| `bin/nikcam.zip` | The same program, ready to run. After changing the source, update it with `build.ps1 -Package`. |
 | `nikcontrol/camera.py` | Runs that program, restarts it after a failure, and restores the camera's state |
 | `nikcontrol/processes.py` | Ends a stuck camera process for certain |
 | `nikcontrol/stack.py` | Focus stacking, and measuring focus positions |
@@ -363,10 +377,10 @@ flowchart LR
 | `nikcontrol/server.py` | The MCP server |
 | `nikcontrol/viewer.py`, `peaking.py` | The window, and focus peaking that ignores noise |
 | `nikcontrol/nef.py` | Checks that NEF files are complete, and extracts their previews |
-| `tools/` | SDK configuration, crash reading, focus precision test, merging example |
+| `tools/` | Crash reading, focus precision test, merging example |
 | `tests/` | Tests that need no camera: `python -m unittest discover tests` |
 
-**Why two languages?** The camera process is C++ because it can then use Nikon's headers directly when it's built, instead of repeating Nikon's data structures here. It also keeps crash dumps clean: they contain only the SDK and one small program. Everything else is Python, which is quicker to change. You don't need a compiler: the finished program is in `bin/nikcam.zip`. It isn't signed.
+**Why two languages?** The camera process is C++ because Windows Portable Devices is a C++ interface. Keeping it a small process of its own also means that a failure there can't take down the server, the window or a running job. Everything else is Python, which is quicker to change. You don't need a compiler: the finished program is in `bin/nikcam.zip`. It isn't signed.
 
 **Be careful with `tools/focus_test.py`.** It measures a lens's precision with hundreds of focus moves. Once per lens is enough.
 
@@ -380,8 +394,8 @@ The full list of goals is in [docs/requirements.md](docs/requirements.md).
 
 ## Licence
 
-This project's own code is under the [MIT License](LICENSE). **That doesn't cover Nikon's files.** `bin/nikcam.zip` includes unchanged runtime files from the Nikon Remote SDK v2.2.0, which belong to Nikon Corporation and are covered by its SDK licence. See [NOTICE.md](NOTICE.md).
+This project's own code is under the [MIT License](LICENSE). Nothing of Nikon's is included: see [NOTICE.md](NOTICE.md).
 
-**For contributors:** don't commit the SDK's documents, headers or sample code, and don't copy text from them.
+**For contributors:** don't commit Nikon's SDK or its documents, headers or sample code, and don't copy text from them.
 
 This is an independent project. It is not made or endorsed by Nikon.

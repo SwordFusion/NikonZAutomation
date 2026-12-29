@@ -1,13 +1,12 @@
 <#
 .SYNOPSIS
-Sets up nikcontrol: Python packages, the camera program and the Nikon SDK's configuration.
+Sets up nikcontrol: Python packages and the camera program.
 
 .DESCRIPTION
     powershell -ExecutionPolicy Bypass -File setup.ps1            use the ready-made camera program in bin\nikcam.zip
-    powershell -ExecutionPolicy Bypass -File setup.ps1 -Build     build it here instead (needs Visual Studio with C++, and the Nikon SDK in NikonSDKv2)
+    powershell -ExecutionPolicy Bypass -File setup.ps1 -Build     build it here instead (needs Visual Studio with C++)
 
-Safe to run again. Nothing outside this folder changes, except the SDK's three configuration files in
-%LOCALAPPDATA%\Nikon\NXTether. Existing ones are backed up.
+Safe to run again. Nothing outside this folder changes.
 #>
 param([switch]$Build)
 $ErrorActionPreference = 'Stop'
@@ -32,7 +31,7 @@ Step 'Camera program'
 New-Item -ItemType Directory -Force build | Out-Null
 try { Expand-Archive 'bin\nikcam.zip' build -Force }
 catch { Stop-Setup "could not unpack bin\nikcam.zip into build: $($_.Exception.Message) If the app is running, close it first" }
-"unpacked from bin\nikcam.zip, with Nikon's runtime files"
+"unpacked from bin\nikcam.zip"
 if ($Build) {
   & powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1
   if ($LASTEXITCODE) { Stop-Setup 'the build failed: see above' }
@@ -40,10 +39,6 @@ if ($Build) {
 if (-not (Test-Path "$env:SystemRoot\System32\vcruntime140_1.dll")) {
   Stop-Setup 'the Microsoft Visual C++ Redistributable (x64) is missing: https://aka.ms/vs/17/release/vc_redist.x64.exe'
 }
-
-Step 'SDK configuration'
-& powershell -NoProfile -ExecutionPolicy Bypass -File tools\install-sdk-config.ps1
-if ($LASTEXITCODE) { Stop-Setup 'installing the SDK configuration failed: see above' }
 
 Write-Host "`nREADY" -ForegroundColor Green
 @'

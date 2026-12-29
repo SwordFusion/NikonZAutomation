@@ -1,5 +1,7 @@
 # Requirements
 
+> **Note, 2026-12-19:** these goals were written when the app was built on Nikon's SDK. It now sends the camera's own commands through Windows and loads no Nikon code. Where this page says "the Nikon SDK", read "the camera program".
+
 The goals this project was planned from. Most are built; [the README](../README.md#whats-missing) lists what's missing.
 
 ## Scope
@@ -10,7 +12,7 @@ The goals this project was planned from. Most are built; [the README](../README.
 - Controlling other equipment, such as sliders, turntables or lights. Other programs can do that and call this app through MCP.
 - Merging focus stacks or exposure brackets (apart from a simple example), stitching, and raw developing.
 - Video recording.
-- More than one camera at a time (a limit of the Nikon SDK).
+- More than one camera at a time.
 
 ## Requirements
 
