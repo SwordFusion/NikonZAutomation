@@ -8,6 +8,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from nikcontrol import camera  # noqa: E402
+from nikcontrol.service import Service  # noqa: E402
 
 
 class ClearMemory(unittest.TestCase):
@@ -30,6 +31,30 @@ class ClearMemory(unittest.TestCase):
             got, _ = self.run_with(side_effect=problem) if problem else self.run_with(return_value=types.SimpleNamespace(stdout=""))
             self.assertFalse(got["ok"])
             self.assertTrue(got["error"])
+
+
+class Zoom(unittest.TestCase):
+    MONITOR, VIEWFINDER = [0, 256, 512, 1024, 2048], [0, 320, 640, 1280, 2560]
+
+    def test_same_magnification_on_either_display(self):
+        for a, b in ((self.MONITOR, self.VIEWFINDER), (self.VIEWFINDER, self.MONITOR)):
+            for i, width in enumerate(a):
+                self.assertEqual(camera.zoom_index(b, width), i)
+                self.assertEqual(camera.zoom_index(a, width), i)
+
+    def test_the_zoom_tool_takes_either_displays_widths(self):
+        now = {"i": 0}
+        cam = types.SimpleNamespace(is_open=True, live=False, choices=lambda n: {"index": now["i"], "choices": self.MONITOR},
+                                    set=lambda n, i: now.update(i=i), label=lambda n: self.MONITOR[now["i"]])
+        svc = Service(cam)
+        self.assertEqual([svc.zoom(w) for w in (640, 512, 2560, 0)], [512, 512, 2048, 0])
+        with self.assertRaises(camera.CameraError):
+            svc.zoom(-1)
+
+    def test_no_zoom_on_offer(self):
+        self.assertEqual(camera.zoom_index([0], 0), 0)
+        with self.assertRaises(camera.CameraError):
+            camera.zoom_index([0], 640)
 
 
 if __name__ == "__main__":

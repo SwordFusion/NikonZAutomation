@@ -16,7 +16,7 @@ import cv2
 import numpy as np
 
 from . import nef
-from .camera import CameraError, CameraRestarted
+from .camera import CameraError, CameraRestarted, zoom_index
 
 SETTINGS = ("ShutterSpeed", "Aperture", "Sensitivity", "WBMode", "WBTuneColorTempEx", "CompressionLevel", "Compress RAW Ex", "Lens Information")
 
@@ -83,14 +83,14 @@ def find_focus(cam, x, y, around=None):
     try:
         if around is not None:
             cam.command("set", "ContrastAFArea", f"{int(x)},{int(y)}")
-            cam.set("LiveViewZoomArea", sizes.index(640))
+            cam.set("LiveViewZoomArea", zoom_index(sizes, 640))
             p = _sweep(cam, max(0, int(around) - 150), 20, 18)
             if p is not None:
                 return round(p)
             cam.set("LiveViewZoomArea", before)
         if not cam.autofocus_at(x, y)["focused"]:
             raise CameraError(f"could not focus at {x}, {y}: choose a spot with more detail, or add light")
-        cam.set("LiveViewZoomArea", sizes.index(640))
+        cam.set("LiveViewZoomArea", zoom_index(sizes, 640))
         away = 0                                        # how far out autofocus left the lens, to within one move
         while not cam.move_focus("near", 300):
             away += 300

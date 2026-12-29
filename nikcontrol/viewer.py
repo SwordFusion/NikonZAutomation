@@ -350,9 +350,9 @@ class Viewer:
             self.progress.create_rectangle(0, 0, w * job["done"] / job["total"], h, fill=ACCENT, outline="")
 
     def show_zooms(self, v):
-        self.zooms = sorted(v["choices"], key=lambda z: -(z or 1e9))
+        old, self.zooms = self.zooms, sorted(v["choices"], key=lambda z: -(z or 1e9))
         self.zoom_at = self.zooms.index(v["value"])
-        if len(self.zoom_buttons) != len(self.zooms):
+        if self.zooms != old:                           # they change when the camera switches between monitor and viewfinder
             for b in self.zoom_buttons:
                 b.destroy()
             self.zoom_buttons = []

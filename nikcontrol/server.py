@@ -121,7 +121,7 @@ def stop_live_view() -> dict[str, Any]:
 
 @tool()
 def zoom(
-    width: Annotated[Literal[0, 320, 640, 1280, 2560], Field(description="how many of the image's 6048 pixels to show across; 0 shows the whole image")],
+    width: Annotated[int, Field(ge=0, le=6048, description="how many of the image's 6048 pixels to show across; 0 shows the whole image. The camera has four levels, about 300, 600, 1200 and 2300; the nearest is used and returned")],
     x: Annotated[float | None, Field(description="centre the zoom here (pixels in the last live view picture)")] = None,
     y: Annotated[float | None, Field(description="centre the zoom here (pixels in the last live view picture)")] = None,
 ) -> dict[str, Any]:

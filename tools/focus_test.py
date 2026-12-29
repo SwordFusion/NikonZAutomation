@@ -16,7 +16,7 @@ import cv2
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from nikcontrol.camera import LOCAL, Camera, CameraError, CameraRestarted  # noqa: E402
+from nikcontrol.camera import LOCAL, Camera, CameraError, CameraRestarted, zoom_index  # noqa: E402
 
 FINE, HALF = 10, 80             # the fine pass: every 10 steps, from 80 before the expected peak to 80 after
 
@@ -85,7 +85,7 @@ def main():
             cam.set("ShutterSpeed", cam.choices("ShutterSpeed")["choices"].index(a.shutter))
         if not cam.autofocus_at(a.x, a.y)["focused"]:
             raise CameraError("autofocus failed at that point: choose one with more detail, or more light")
-        cam.set("LiveViewZoomArea", cam.choices("LiveViewZoomArea")["choices"].index(1280))
+        cam.set("LiveViewZoomArea", zoom_index(cam.choices("LiveViewZoomArea")["choices"], 1280))
         # where is the subject, in steps from the end stop?
         rig.home()
         coarse, pos = [], 0

@@ -47,8 +47,8 @@ class Lens:
     """Positions and end stop only. Autofocus puts it at the peak."""
     _live = True
 
-    def __init__(self, peak):
-        self.peak, self.pos, self.count = peak, 2500, 0
+    def __init__(self, peak, zooms=(0, 320, 640, 1280, 2560)):
+        self.peak, self.pos, self.count, self.zooms, self.zoomed = peak, 2500, 0, list(zooms), []
 
     def move_focus(self, way, n):
         self.count += 1
@@ -68,12 +68,13 @@ class Lens:
         return {"focused": True}
 
     def choices(self, name):
-        return {"index": 0, "choices": [0, 320, 640, 1280]}
+        return {"index": 0, "choices": self.zooms}
 
-    def set(self, *a):
+    def set(self, name, value):
+        self.zoomed.append(self.zooms[value])
+
+    def command(self, *a):
         pass
-
-    command = set
 
 
 class Stack(unittest.TestCase):
@@ -132,6 +133,15 @@ class Stack(unittest.TestCase):
         c = Lens(4280)
         with mock.patch("nikcontrol.stack._look", lambda cam: 0.1 + 20 / (1 + ((cam.pos - cam.peak) / 10) ** 4)):
             self.assertLess(abs(find_focus(c, 100, 100, 2000) - 4280), 12)
+
+    def test_finds_focus_on_either_display(self):
+        """The camera offers other zoom widths on its monitor than in its viewfinder."""
+        for zooms, used in (((0, 256, 512, 1024, 2048), 512), ((0, 320, 640, 1280, 2560), 640)):
+            for around in (None, 4300):
+                c = Lens(4280, zooms)
+                with mock.patch("nikcontrol.stack._look", lambda cam: 0.1 + 20 / (1 + ((cam.pos - cam.peak) / 10) ** 4)):
+                    self.assertLess(abs(find_focus(c, 100, 100, around) - 4280), 12)
+                self.assertEqual(c.zoomed, [used, 0])
 
     def test_plan(self):
         self.assertEqual(plan_stack(1000, 1100, 25), {"start": 950, "step": 25, "slices": 9})

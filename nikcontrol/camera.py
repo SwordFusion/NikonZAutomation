@@ -20,6 +20,7 @@ import ctypes
 import glob
 import itertools
 import json
+import math
 import os
 import shutil
 import struct
@@ -45,6 +46,19 @@ MAX_RESTARTS = 3            # in a row, before giving up and asking for a person
 
 Frame = collections.namedtuple("Frame", "info jpeg time")
 _numbers = itertools.count(1)
+
+
+def zoom_index(sizes, width):
+    """Which of the live view zoom widths the camera offers now is the same magnification as `width`, or nearest to it.
+
+    The widths depend on the display the camera is using: 256, 512, 1024, 2048 on the monitor and 320, 640, 1280, 2560 in
+    the viewfinder, for the same four magnifications. 0 is the whole image."""
+    if not width:
+        return sizes.index(0)
+    zoomed = [s for s in sizes if s]
+    if not zoomed:
+        raise CameraError("the camera can't zoom live view right now")
+    return sizes.index(min(zoomed, key=lambda s: abs(math.log(s / width))))
 
 
 class CameraError(RuntimeError):

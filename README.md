@@ -332,6 +332,7 @@ Tested on one Z5 II (firmware 1.20): 60 pictures in a row with live view on, wit
 | **A picture that was never fetched stays in the camera's memory,** and is offered again to whatever connects next. | It tells the camera to delete what it still holds each time it connects. |
 | **After a failure, the camera is still in live view.** | Any leftover live view is stopped before starting it. |
 | **After zooming, the next few live view pictures are still the old ones.** | It waits for the first picture at the new zoom. |
+| **The zoom widths depend on the display in use:** 256, 512, 1024 and 2048 pixels on the monitor, 320, 640, 1280 and 2560 in the viewfinder, for the same four magnifications. | It asks for the current list each time and uses the nearest width. |
 | **The camera reports that a picture is ready only when asked for its events.** | While a picture is being taken, it asks about every 20 ms. Otherwise twice a second, which is also how it notices a dial being turned. |
 | **The facts in front of each live view picture are big-endian,** unlike everything else the camera sends. | It reads them that way. |
 

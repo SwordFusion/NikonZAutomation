@@ -15,7 +15,7 @@ import cv2
 import numpy as np
 
 from . import nef
-from .camera import LOCAL, Camera, CameraError, CameraRestarted
+from .camera import LOCAL, Camera, CameraError, CameraRestarted, zoom_index
 from .peaking import peaking
 from .stack import Cancelled, check_stack, find_focus, plan_stack, run_stack, sharpness
 
@@ -319,14 +319,17 @@ class Service:
         return {"live_view": False}
 
     def zoom(self, width=None):
-        """width: how many camera pixels across the picture shows. 0: the whole image."""
+        """width: how many camera pixels across the picture shows. 0: the whole image. The nearest width the camera offers is
+        used, because they differ between its monitor and its viewfinder. Returns the one in use."""
         self._need()
         if width is not None:
             with self._operation("zooming"):
                 sizes = self.cam.choices("LiveViewZoomArea")["choices"]
-                if width not in sizes:
-                    raise CameraError(f"zoom must be one of {sizes} (camera pixels across; 0 is the whole image)")
-                self._again(lambda: self.cam.set("LiveViewZoomArea", sizes.index(width)))
+                if width < 0:
+                    raise CameraError("zoom must be 0 (the whole image) or a number of camera pixels across")
+                i = zoom_index(sizes, width)
+                width = sizes[i]
+                self._again(lambda: self.cam.set("LiveViewZoomArea", i))
                 until = time.time() + 2                 # the pictures change a moment later
                 while self.cam.live and time.time() < until:
                     f = self.cam.frame(after=time.time(), timeout=1)
